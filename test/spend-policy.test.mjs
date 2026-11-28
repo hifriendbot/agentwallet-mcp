@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
 const {
-  parsePolicy, hostMatches, hostAllowed, recipientAllowed, targetAllowed, assetAllowed, toolAllowed, perHostRule, units, human, rawToUnits, loadPolicy, needsLedger, canonicalHost, hostOf,
+  parsePolicy, hostMatches, hostAllowed, recipientAllowed, targetAllowed, assetAllowed, toolAllowed, perHostRules, perPaymentLimit, units, human, rawToUnits, loadPolicy, needsLedger, canonicalHost, hostOf,
 } = await import('../build/policy.js');
 const { Ledger } = await import('../build/ledger.js');
 const { encryptKeyfile, decryptKeyfile, isEncryptedKeyfile, keyfilePassphrase, openKeyfile } = await import('../build/keyfile.js');
@@ -92,8 +92,10 @@ check('tool allow and deny lists', () => {
 });
 check('per_host rule lookup follows the same matching', () => {
   const p = { version: 1, per_host: { '*.example.com': { daily: '1', per_payment: '0.1' } } };
-  assert.equal(perHostRule(p, 'api.example.com').per_payment, '0.1');
-  assert.equal(perHostRule(p, 'example.com'), null);
+  assert.equal(perPaymentLimit(p, 'api.example.com').per_payment, '0.1');
+  assert.equal(perPaymentLimit(p, 'example.com'), null);
+  assert.deepEqual(perHostRules(p, 'example.com'), []);
+  assert.deepEqual(perHostRules(p, 'api.example.com'), [{ pattern: '*.example.com', daily: '1', per_payment: '0.1' }]);
 });
 // 1.14.5: "api.example.com." is api.example.com. Node keeps the root dot in
 // URL.hostname (and decodes %2E into one), and the raw string matched nothing
@@ -102,7 +104,7 @@ check('a trailing DNS root dot names the same host: deny, wildcard deny and per_
   const p = { version: 1, hosts: { deny: ['api.example.com', '*.blocked.example.com'] }, per_host: { 'api.example.com': { daily: '1', per_payment: '0.10' } } };
   for (const spelled of ['api.example.com.', 'API.example.com.', 'api.example.com..']) {
     assert.equal(hostAllowed(p, spelled).ok, false, spelled);
-    assert.equal(perHostRule(p, spelled)?.per_payment, '0.10', spelled);
+    assert.equal(perPaymentLimit(p, spelled)?.per_payment, '0.10', spelled);
   }
   assert.equal(hostAllowed(p, 'a.blocked.example.com.').ok, false);
   assert.equal(hostMatches('*.example.com', 'example.com.'), false, 'the apex with a root dot is still the apex');
@@ -120,8 +122,8 @@ check('the ledger sums and lists a host by its canonical name, old dotted lines 
   const file = join(dir, 'dotted-ledger.jsonl');
   const l = new Ledger(file);
   const mk = (host) => ({ tool: 'pay_x402', mode: 'local', wallet: 'local', chainId: 8453, asset: USDC_BASE, assetLabel: 'USDC', raw: '250000', decimals: 6, usd: '0.25', to: DEAD, host, resource: 'GET /x', method: 'exact' });
-  l.settle(l.reserve(mk('api.example.com.'), { usd: undefined, native: undefined, host: null, unpriced: 'refuse' }), 'settled', null);
-  l.settle(l.reserve(mk('api.example.com'), { usd: undefined, native: undefined, host: null, unpriced: 'refuse' }), 'settled', null);
+  l.settle(l.reserve(mk('api.example.com.'), { usd: undefined, native: undefined, hosts: [], unpriced: 'refuse' }), 'settled', null);
+  l.settle(l.reserve(mk('api.example.com'), { usd: undefined, native: undefined, hosts: [], unpriced: 'refuse' }), 'settled', null);
   assert.equal(human(l.spentUsd(Date.now(), 'api.example.com').daily), '0.5');
   assert.equal(human(l.spentUsd(Date.now(), 'api.example.com.').daily), '0.5');
   assert.equal(l.payments({ limit: 10, host: 'api.example.com' }).length, 2);
@@ -149,7 +151,7 @@ check('loadPolicy: no env means an empty policy; a budget needs a ledger next to
 console.log('\nLedger: budgets, voids, chain integrity\n');
 
 const spend = (over = {}) => ({ tool: 'pay_x402', mode: 'local', wallet: 'local', chainId: 8453, asset: USDC_BASE, assetLabel: 'USDC', raw: '2000000', decimals: 6, usd: '2', to: DEAD, host: 'api.example.com', resource: 'https://api.example.com/x', method: 'eip3009', ...over });
-const limits = (over = {}) => ({ usd: { daily: '5', monthly: '50' }, native: undefined, host: null, unpriced: 'refuse', ...over });
+const limits = (over = {}) => ({ usd: { daily: '5', monthly: '50' }, native: undefined, hosts: [], unpriced: 'refuse', ...over });
 
 const ledgerPath = join(dir, 'ledger.jsonl');
 const L = new Ledger(ledgerPath);
@@ -170,10 +172,10 @@ check('a voided reservation gives the budget back', () => {
   assert.equal(L.check(spend(), limits()).ok, true);
 });
 check('per-host ceilings use the host sums', () => {
-  const r = L.check(spend(), limits({ host: { pattern: 'api.example.com', daily: '3' } }));
+  const r = L.check(spend(), limits({ hosts: [{ pattern: 'api.example.com', daily: '3' }] }));
   assert.equal(r.ok, false);
   assert.match(r.reason, /per_host\["api.example.com"\] daily budget of 3/);
-  assert.equal(L.check(spend({ host: 'other.example.com' }), limits({ host: { pattern: 'other.example.com', daily: '3' } })).ok, true);
+  assert.equal(L.check(spend({ host: 'other.example.com' }), limits({ hosts: [{ pattern: 'other.example.com', daily: '3' }] })).ok, true);
 });
 check('an unpriced asset is refused under a budget unless the policy allows it, and never counted', () => {
   const r = L.check(spend({ asset: OTHER, assetLabel: OTHER, usd: null }), limits());
@@ -1509,7 +1511,8 @@ check('an EIP-6909 transfer is recipient-checked, and with unpriced_spends allow
 });
 
 // (4) Redemptions: ERC-4626 redeem and withdraw pay the vault's position to the receiver; Aave withdraw names the underlying.
-const rdEnv = b10Policy('redeem', { version: 1, budget: { daily: '1' }, recipients: { deny: [OTHER] } });
+// The pool is listed: since 1.14.16 a Pool.withdraw is priced only at a contract in contracts.allow (audit-11416b.test.mjs).
+const rdEnv = b10Policy('redeem', { version: 1, budget: { daily: '1' }, recipients: { deny: [OTHER] }, contracts: { allow: ['8453:' + POOL] } });
 const rdOpenEnv = b10Policy('redeem-open', { version: 1, budget: { daily: '1' }, unpriced_spends: 'allow', recipients: { deny: [OTHER] } });
 const rDenied = await b10One(b10Send(redeem4626(500, OTHER, TEST_ADDRESS), VAULT), rdEnv);
 const rUnpriced = await b10One(b10Send(redeem4626(500, DEAD, TEST_ADDRESS), VAULT), rdEnv);
@@ -1561,16 +1564,16 @@ check('simulate_transaction reports a redemption as a token spend to the receive
   const l = new Ledger(join(dir, 'b10-native-ledger.jsonl'));
   const native = { tool: 'transfer', mode: 'local', wallet: 'local', chainId: 8453, asset: '', assetLabel: 'ETH', raw: '1000000000000000', decimals: 18, usd: null, to: DEAD, host: null, resource: null, method: 'native' };
   check('ledger: a native spend with no native_budget for its chain is refused under a dollar budget with unpriced_spends refuse, named as such', () => {
-    const r = l.check(native, { usd: { daily: '0.5' }, native: undefined, host: null, unpriced: 'refuse' });
+    const r = l.check(native, { usd: { daily: '0.5' }, native: undefined, hosts: [], unpriced: 'refuse' });
     assert.equal(r.ok, false);
     assert.match(r.reason, /no native_budget\.8453/);
   });
   check('ledger: the same spend is refused under a per-host ceiling alone, allowed with unpriced_spends allow, and counted by native_budget when one is set', () => {
-    assert.equal(l.check({ ...native, host: 'api.example.com' }, { usd: undefined, native: undefined, host: { pattern: 'api.example.com', daily: '1' }, unpriced: 'refuse' }).ok, false);
-    assert.equal(l.check(native, { usd: { daily: '0.5' }, native: undefined, host: null, unpriced: 'allow' }).ok, true);
-    assert.equal(l.check(native, { usd: { daily: '0.5' }, native: { daily: '0.01' }, host: null, unpriced: 'refuse' }).ok, true);
-    assert.equal(l.check({ ...native, raw: '20000000000000000' }, { usd: { daily: '0.5' }, native: { daily: '0.01' }, host: null, unpriced: 'refuse' }).ok, false);
-    assert.equal(l.check(native, { usd: undefined, native: undefined, host: null, unpriced: 'refuse' }).ok, true, 'no budget at all: nothing to count against');
+    assert.equal(l.check({ ...native, host: 'api.example.com' }, { usd: undefined, native: undefined, hosts: [{ pattern: 'api.example.com', daily: '1' }], unpriced: 'refuse' }).ok, false);
+    assert.equal(l.check(native, { usd: { daily: '0.5' }, native: undefined, hosts: [], unpriced: 'allow' }).ok, true);
+    assert.equal(l.check(native, { usd: { daily: '0.5' }, native: { daily: '0.01' }, hosts: [], unpriced: 'refuse' }).ok, true);
+    assert.equal(l.check({ ...native, raw: '20000000000000000' }, { usd: { daily: '0.5' }, native: { daily: '0.01' }, hosts: [], unpriced: 'refuse' }).ok, false);
+    assert.equal(l.check(native, { usd: undefined, native: undefined, hosts: [], unpriced: 'refuse' }).ok, true, 'no budget at all: nothing to count against');
   });
 }
 const nRefuseEnv = { ...baseEnv, AGENTWALLET_POLICY: (() => { const f = join(dir, 'b10-native-refuse.json'); writeFileSync(f, JSON.stringify({ version: 1, budget: { daily: '1' } })); return f; })(), AGENTWALLET_LEDGER: join(dir, 'b10-native-refuse-ledger.jsonl') };

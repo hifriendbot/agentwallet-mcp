@@ -18,7 +18,7 @@
  */
 import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost } from './policy.js';
+import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost, hostMatches } from './policy.js';
 
 /**
  * 'approval' is an ERC-20 allowance granted (approve, increaseAllowance, Permit2.approve): a spend the spender executes later, counted when granted.
@@ -111,7 +111,8 @@ export interface ReserveInput {
 export interface Limits {
   usd?: { daily?: string; monthly?: string; total?: string };
   native?: { daily?: string; monthly?: string; total?: string };
-  host?: { pattern: string; daily?: string; monthly?: string } | null;
+  /** Every per_host entry that matches the spend's host (policy.perHostRules); each is checked against the sum over the hosts its own pattern matches. */
+  hosts?: Array<{ pattern: string; daily?: string; monthly?: string }>;
   unpriced: 'refuse' | 'allow';
 }
 
@@ -262,7 +263,7 @@ export class Ledger {
     return this.entries.filter((e): e is SpendEntry => e.kind === 'spend' && !voided.has(e.seq));
   }
 
-  /** Dollar sums over rolling windows from a fresh read of the file; nowMs for tests. */
+  /** Dollar sums over rolling windows from a fresh read of the file; nowMs for tests. `host` is a host or a per_host pattern: "*.example.com" sums every subdomain. */
   spentUsd(nowMs = Date.now(), host?: string): Spent {
     this.sync();
     return this.sumUsd(nowMs, host);
@@ -277,11 +278,14 @@ export class Ledger {
     this.sync();
     return this.sumNative(chainId, nowMs);
   }
-  private sumUsd(nowMs: number, host?: string): Spent {
+  private sumUsd(nowMs: number, pattern?: string): Spent {
     // Lines are written with the canonical host, but a ledger from before 1.14.5
-    // may hold "api.example.com." lines; they belong to the same host's sum.
-    const want = host === undefined ? undefined : canonicalHost(host);
-    return this.sum(nowMs, e => (want === undefined || (e.host !== null && canonicalHost(e.host) === want)) && e.usd !== null ? units(e.usd!) : 0n);
+    // may hold "api.example.com." lines; they belong to the same host's sum
+    // (hostMatches canonicalises both sides). A wildcard pattern sums every
+    // host it matches: until 1.14.16 the sum was keyed by the exact host, so
+    // a "*.example.com" ceiling was a separate ceiling per subdomain
+    // (reported privately 2026-11-27).
+    return this.sum(nowMs, e => (pattern === undefined || (e.host !== null && hostMatches(pattern, e.host))) && e.usd !== null ? units(e.usd!) : 0n);
   }
   private sumNative(chainId: number, nowMs: number): Spent {
     return this.sum(nowMs, e => e.chain_id === chainId && e.asset === '' ? rawToUnits(e.raw, nativeDecimalsOf(chainId)) : 0n);
@@ -319,11 +323,11 @@ export class Ledger {
       if (limits.native) {
         const r = refusal(limits.native, this.sumNative(input.chainId, nowMs), amount18, `native_budget.${input.chainId}`);
         if (r) return { ok: false, reason: r };
-      } else if (limits.unpriced === 'refuse' && (limits.usd || limits.host)) {
+      } else if (limits.unpriced === 'refuse' && (limits.usd || limits.hosts?.length)) {
         return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is the chain's own coin, which the dollar budget cannot price, and the policy has no native_budget.${input.chainId}; refused (add native_budget.${input.chainId} to the policy to count it, or set unpriced_spends to "allow" to let native spends through uncounted). Nothing was signed.` };
       }
     } else if (input.usd === null) {
-      if (limits.unpriced === 'refuse' && (limits.usd || limits.host)) {
+      if (limits.unpriced === 'refuse' && (limits.usd || limits.hosts?.length)) {
         return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is not a registry stablecoin, so the dollar budget cannot count it; refused (set unpriced_spends to "allow" in the policy to let such spends through uncounted).` };
       }
     }
@@ -331,8 +335,10 @@ export class Ledger {
       const usd18 = units(input.usd);
       const r = refusal(limits.usd, this.sumUsd(nowMs), usd18, 'budget');
       if (r) return { ok: false, reason: r };
-      if (limits.host && input.host) {
-        const h = refusal({ daily: limits.host.daily, monthly: limits.host.monthly }, this.sumUsd(nowMs, input.host), usd18, `per_host["${limits.host.pattern}"]`);
+      // Every per_host entry that matches the host binds, each against the
+      // sum over the hosts its own pattern matches (1.14.16).
+      if (input.host) for (const rule of limits.hosts ?? []) {
+        const h = refusal({ daily: rule.daily, monthly: rule.monthly }, this.sumUsd(nowMs, rule.pattern), usd18, `per_host["${rule.pattern}"]`);
         if (h) return { ok: false, reason: h };
       }
     }

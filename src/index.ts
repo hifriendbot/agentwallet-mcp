@@ -85,7 +85,7 @@ import {
 } from './local-solana.js';
 import { localSimulate } from './local-wallet.js';
 import {
-  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, unknownCallAllowed, chainAllowed, assetAllowed, perHostRule, toolAllowed, hostOf,
+  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, unknownCallAllowed, namedTokenCallAllowed, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, hostOf,
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
 } from './policy.js';
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
@@ -134,8 +134,8 @@ function limitsFor(host: string | null): Limits {
   return {
     usd: p.budget,
     native: undefined, // filled per chain in reserveSpend
-    host: host ? perHostRule(p, host) : null,
-    unpriced: p.unpriced_spends ?? (p.budget ? 'refuse' : 'allow'),
+    hosts: host ? perHostRules(p, host) : [],
+    unpriced: unpricedRule(p),
   };
 }
 
@@ -209,8 +209,20 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * recipient, who owns the account and can close it for the lamports. Before
  * 1.14.7 that rent met the per-transaction SOL cap only and never the rolling
  * native_budget (reported privately 2026-10-26).
+ *
+ * `called` is the contract the call is sent to when that is not the asset:
+ * Aave Pool.withdraw and both Permit2 shapes name their token in a calldata
+ * word, so `asset` is the token and the pool or Permit2 appeared nowhere on
+ * the decoded send. contracts.deny and recipients.deny were then checked
+ * against the token alone, and a call to a denied pool or a denied Permit2
+ * went out (reported privately 2026-11-27, 1.14.16).
+ *
+ * `calledAs` is set beside it when nothing identifies that contract: Permit2
+ * is one known address per chain, but Pool.withdraw is priced on its words at
+ * whatever contract it is sent to, so under a policy the contract must be one
+ * the operator listed (reported privately 2026-11-28, 1.14.16).
  */
-type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string };
+type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
 const WRAPPED_NATIVE_SELECTORS = new Set(['d0e30db0', '2e1a7d4d']);
 
@@ -368,21 +380,23 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       // recognised: the contract keeps whatever rides along. It is a second
       // spend, native, to the contract (reported privately 2026-10-23, 1.14.4).
       const carried = BigInt(value) > 0n ? { raw: value, to } : undefined;
+      // Set on every priced shape whose token is not the contract called.
+      const called = token.toLowerCase() === to.toLowerCase() ? {} : { called: to, ...(layout.permit2Only ? {} : { calledAs: layout.what }) };
       if (layout.operator) {
         // setApprovalForAll(operator, false) takes a grant away and moves
         // nothing: a zero-value call to the collection, reserving nothing.
         const granted = layout.amountIndex < 0 || BigInt('0x' + wordAt(layout.amountIndex)) !== 0n;
         if (!granted) return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId) };
-        return { kind: 'approval', to: counterparty, asset: token, raw: UINT256_MAX.toString(), decimals: 0, unbounded: true, ...(carried ? { carried } : {}) };
+        return { kind: 'approval', to: counterparty, asset: token, raw: UINT256_MAX.toString(), decimals: 0, unbounded: true, ...(carried ? { carried } : {}), ...called };
       }
       const amount = layout.amountIndex < 0 ? 1n : layout.batch ? batchTotal(wordAt, layout.amountIndex) : BigInt('0x' + wordAt(layout.amountIndex));
       if (layout.kind === 'approval' && amount >= UNBOUNDED_APPROVAL) {
-        return { kind: 'approval', to: counterparty, asset: token, raw: amount.toString(), decimals: 0, unbounded: true, ...(carried ? { carried } : {}) };
+        return { kind: 'approval', to: counterparty, asset: token, raw: amount.toString(), decimals: 0, unbounded: true, ...(carried ? { carried } : {}), ...called };
       }
       if (layout.nft) {
         // A collection has no decimals and no price: whole tokens, unpriced,
         // to the recipient, recorded under the collection's address.
-        return { kind: layout.kind, to: counterparty, asset: token, raw: amount.toString(), decimals: 0, ...(carried ? { carried } : {}) };
+        return { kind: layout.kind, to: counterparty, asset: token, raw: amount.toString(), decimals: 0, ...(carried ? { carried } : {}), ...called };
       }
       // Decimals matter here only to price a registry stablecoin (resolved
       // offline) and to print the ledger amount. A token the registry and the
@@ -392,7 +406,7 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       // their own terms (audit-11312: transferAndCall on a not-a-token target).
       let decimals = 0;
       try { decimals = await resolveTrustedDecimals(chainId, token); } catch { decimals = 0; }
-      return { kind: layout.kind, to: counterparty, asset: token, raw: amount.toString(), decimals, ...(carried ? { carried } : {}) };
+      return { kind: layout.kind, to: counterparty, asset: token, raw: amount.toString(), decimals, ...(carried ? { carried } : {}), ...called };
     }
     // Every priced layout has returned by now; a Permit2 target here is a call
     // the table does not know.
@@ -425,7 +439,8 @@ function methodOf(kind: DescribedSend['kind']): SpendMethod {
  * The list checks every send gets before anything is reserved: the chain, and
  * for a contract call or an approval the contract itself against the deny
  * list (an approval's contract is the token; its spender is checked as a
- * recipient when the spend is reserved). Throws the refusal.
+ * recipient when the spend is reserved), and the contract the call is sent to
+ * when the token is named in the calldata instead. Throws the refusal.
  */
 function assertSendTarget(d: DescribedSend, chainId: number): void {
   const c = chainAllowed(POL(), chainId);
@@ -441,6 +456,15 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
   if (d.carried) {
     const t = targetAllowed(POL(), d.carried.to, chainId); // the contract that keeps the value
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
+  }
+  if (d.called) {
+    const t = targetAllowed(POL(), d.called, chainId); // the pool or Permit2 the call is sent to, when the token is a calldata word (1.14.16)
+    if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
+    // A shape priced on a token word is priced only at a contract the operator listed (1.14.16).
+    if (d.calledAs && POLICY.path) {
+      const n = namedTokenCallAllowed(POL(), chainId, d.called, d.calledAs);
+      if (!n.ok) throw new Error(n.reason + ' Nothing was signed.');
+    }
   }
   // Calldata the table cannot price is the operator's call, not the table's
   // (1.14.11). Without a policy nothing changes: the local caps and the
@@ -549,6 +573,14 @@ interface X402Response {
 
 const NOT_HANDLED = Symbol('not-handled');
 
+/**
+ * What api() tells the local signer about the reservation it just wrote. It
+ * travels beside the request body, never inside it, so no tool argument can
+ * set it. `rentReserved` is the token-account rent, in lamports, that the
+ * policy reserved for an SPL send (0n when the recipient's account existed).
+ */
+interface LocalContext { rentReserved?: bigint }
+
 function localChainId(body?: Record<string, unknown>, qs?: URLSearchParams): number {
   const fromBody = body?.chain_id;
   if (typeof fromBody === 'number') return fromBody;
@@ -589,7 +621,8 @@ function refuseMissingLocalKey(family: 'solana' | 'evm'): never {
 async function routeLocally(
   path: string,
   method: string,
-  body?: Record<string, unknown>
+  body?: Record<string, unknown>,
+  local?: LocalContext
 ): Promise<unknown | typeof NOT_HANDLED> {
   const [rawPath, rawQs = ''] = path.split('?');
   const qs = new URLSearchParams(rawQs);
@@ -609,7 +642,8 @@ async function routeLocally(
           to,
           value,
           Number(body.token_decimals ?? 6),
-          chainId
+          chainId,
+          local?.rentReserved
         );
       }
       return localSolTransfer(to, value, chainId);
@@ -769,6 +803,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
   const m = /^\/wallets\/([^/]+)\/(send|sign)(\?|$)/.exec(path);
   const signsTx = m !== null && (m[2] === 'send' || typeof body?.message !== 'string');
   let reservedChain: number | null = null;
+  let local: LocalContext | undefined;
   if (method === 'POST' && m && body && signsTx) {
     const chainId = localChainId(body, new URLSearchParams(path.split('?')[1] || ''));
     // The custodian must execute on the chain the policy priced. A body with
@@ -781,6 +816,10 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     reservedChain = chainId;
     const d = await describeSend(body, chainId);
     assertSendTarget(d, chainId);
+    // The signer reads the recipient's token account again when it builds the
+    // send. It is handed the rent this reservation counted, and refuses to
+    // create an account on more (1.14.16).
+    if (d.kind === 'spl' && isSolanaLocalMode()) local = { rentReserved: d.carried?.rent ? BigInt(d.carried.raw) : 0n };
     const tool = ctx.tool || (m[2] === 'sign' ? 'sign_transaction' : 'send');
     // One line per spend the call makes (a token call that also carries native
     // value makes two); a refusal of a later one releases the earlier ones.
@@ -792,7 +831,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     }
   }
   try {
-    const out = await apiInner(path, method, body, extraHeaders);
+    const out = await apiInner(path, method, body, extraHeaders, local);
     // A custodian that answers with a chain other than the one it was asked
     // for executed somewhere the ledger did not count; the line cannot be
     // re-booked (the spend is live), so the mismatch is written onto it and
@@ -822,14 +861,14 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
   }
 }
 
-async function apiInner(path: string, method = 'GET', body?: Record<string, unknown>, extraHeaders?: Record<string, string>): Promise<unknown> {
+async function apiInner(path: string, method = 'GET', body?: Record<string, unknown>, extraHeaders?: Record<string, string>, local?: LocalContext): Promise<unknown> {
   /* Local mode intercepts here rather than inside each tool. Routing at the
      single choke point every funds operation already passes through means no
      tool can quietly stay custodial because someone forgot to update it. */
   if (anyLocalMode()) {
     let handled: unknown;
     try {
-      handled = await routeLocally(path, method, body);
+      handled = await routeLocally(path, method, body, local);
     } catch (e) {
       throw carryMaybeLive(e, new Error(redactRpcSecrets(e))); // viem puts the RPC URL, key and all, in its messages; the may-be-live marker rides along
     }
@@ -1117,6 +1156,12 @@ async function handleX402Payment(
   // gives its slot back below; one that may be live keeps it. The ledger's
   // own auto-pay lines are counted too, so several processes sharing one
   // ledger share the hour; without a ledger file the count is per process.
+  // The host list is asked first: a host the policy refuses pays nothing, so
+  // it takes no slot. The check used to sit after the slot was taken and threw
+  // without giving it back, so every refused call used up one of the hour's
+  // payments (reported privately 2026-11-28, 1.14.16).
+  const hostRule = hostAllowed(POL(), hostOf(API_BASE));
+  if (!hostRule.ok) throw new Error(`x402 auto-pay refused: ${hostRule.reason}`);
   const hourAgo = Date.now() - 3_600_000;
   while (autopayLog.length && autopayLog[0] < hourAgo) autopayLog.shift();
   const made = Math.max(autopayLog.length, LEDGER.countSince('autopay', hourAgo));
@@ -1130,8 +1175,6 @@ async function handleX402Payment(
   // Send payment using our wallet (with X-AGW-SKIP-X402 to prevent recursion).
   // The ledger context names the API host and route; the /send hook reserves and settles the spend.
   const ctx = { 'X-AGW-SKIP-X402': 'true', 'X-AGW-CTX': JSON.stringify({ tool: 'autopay', host: hostOf(API_BASE), resource: `${originalMethod} ${originalPath.split('?')[0]}`, method: 'autopay' }) };
-  const hostRule = hostAllowed(POL(), hostOf(API_BASE));
-  if (!hostRule.ok) throw new Error(`x402 auto-pay refused: ${hostRule.reason}`);
   let txHash: string;
   try {
     if (tokenAddress) {
@@ -1185,8 +1228,14 @@ async function handleX402Payment(
   await new Promise(resolve => setTimeout(resolve, waitMs));
 
   // Retry original request with payment proof; the payment rides along in the result,
-  // which used to say nothing about it (round 3).
-  const paid = await api(originalPath, originalMethod, originalBody, { 'X-PAYMENT': paymentHeader });
+  // which used to say nothing about it (round 3). The retry goes through
+  // apiInner, not api(): the api() call that received the 402 already holds
+  // this request's reservation and settles it with this answer. Retrying
+  // through api() reserved the same send a second time, so a 1.00 send with a
+  // 0.01 fee counted 2.01, and under a budget with room for it once the fee
+  // was paid and the wallet then refused its own retry (reported privately
+  // 2026-11-28, 1.14.16). The body is the one api() priced, chain included.
+  const paid = await apiInner(originalPath, originalMethod, originalBody, { 'X-PAYMENT': paymentHeader });
   if (paid && typeof paid === 'object' && !Array.isArray(paid)) return { ...(paid as Record<string, unknown>), autopay_payment: autopayNotice };
   return { result: paid, autopay_payment: autopayNotice };
 }
@@ -1512,7 +1561,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.15',
+    version: '1.14.16',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2498,7 +2547,7 @@ tool(
     // per-host ceiling, and whether the rolling budgets have room. Nothing is
     // recorded here; the reservation is written at signing time.
     const payHost = hostOf(url);
-    const hostLimit = perHostRule(POL(), payHost);
+    const hostLimit = perPaymentLimit(POL(), payHost);
     const amount18 = rawToUnits(rawAmount, trustedDecimals);
     const policyInput: ReserveInput = {
       tool: 'pay_x402', mode: anyLocalMode() ? 'local' : 'hosted', wallet: walletKey, chainId, asset: tokenAddress, assetLabel: tokenLabel,
@@ -2507,7 +2556,7 @@ tool(
     };
     if (!alreadySigned) {
       const hostRule = hostAllowed(POL(), payHost);
-      const perPay = hostLimit?.per_payment && amount18 > policyUnits(hostLimit.per_payment)
+      const perPay = hostLimit && amount18 > policyUnits(hostLimit.per_payment)
         ? `policy per_host["${hostLimit.pattern}"].per_payment is ${hostLimit.per_payment}, below the ${amount} ${tokenLabel} this endpoint asks; refused. Only the operator can raise it.` : null;
       const v = !hostRule.ok ? hostRule : perPay ? { ok: false as const, reason: perPay } : spendVerdict(policyInput);
       if (!v.ok) {
@@ -3259,8 +3308,8 @@ tool(
       } else if (appr?.above && a18 > policyUnits(appr.above)) human = `above the policy's confirmation threshold of ${appr.above}; the human at the client will be asked through elicitation`;
       const hostRule = hostAllowed(POL(), host);
       if (!hostRule.ok) refusals.push(hostRule.reason);
-      const hostLimit = perHostRule(POL(), host);
-      if (hostLimit?.per_payment && a18 > policyUnits(hostLimit.per_payment)) refusals.push(`policy per_host["${hostLimit.pattern}"].per_payment is ${hostLimit.per_payment}, below this price.`);
+      const hostLimit = perPaymentLimit(POL(), host);
+      if (hostLimit && a18 > policyUnits(hostLimit.per_payment)) refusals.push(`policy per_host["${hostLimit.pattern}"].per_payment is ${hostLimit.per_payment}, below this price.`);
       const v = spendVerdict({
         tool: 'quote_x402', mode: anyLocalMode() ? 'local' : 'hosted', wallet: anyLocalMode() ? 'local' : '?', chainId, asset: tokenAddress, assetLabel: tokenLabel,
         raw: rawAmount, decimals: trustedDecimals, usd: usdOf(chainId, tokenAddress, rawAmount, trustedDecimals), to: String(option.payTo), host, resource: authorizationResource(url),
@@ -3351,8 +3400,9 @@ tool(
   async () => {
     const p = POL();
     const perHost: Record<string, unknown> = {};
+    // A wildcard entry is one ceiling over every host it matches, and its
+    // line reports that sum (1.14.16; it used to report nothing).
     for (const [pattern, rule] of Object.entries(p.per_host || {})) {
-      if (pattern.startsWith('*.')) { perHost[pattern] = { rule, spent: 'wildcard patterns are summed per exact host; see list_payments' }; continue; }
       perHost[pattern] = { rule, ...budgetReport({ daily: rule.daily, monthly: rule.monthly }, LEDGER.spentUsd(Date.now(), pattern)) };
     }
     const nativeBudgets: Record<string, unknown> = {};

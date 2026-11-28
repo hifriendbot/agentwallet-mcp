@@ -123,6 +123,36 @@ await passedGuard('approve is absolute: it replaces the allowance, so no read an
 await refused('an oversized increment still refuses on its own',
   nextToken(), inc(2000000n), /standing allowance|exceeds/);
 
+// Reported privately 2026-11-27 (1.14.16): the legacy StandardToken
+// increaseApproval(address,uint256) adds to the allowance exactly as
+// increaseAllowance does. It was priced from 1.14.10 on, but only its
+// increment was compared with the cap, so the 2026-09-28 finding above was
+// open again through the sibling selector.
+console.log('\nincreaseApproval (0xd73dd623) is checked on the resulting total too\n');
+
+const incApproval = (n) => '0xd73dd623' + SPENDER.slice(2).toLowerCase().padStart(64, '0') + BigInt(n).toString(16).padStart(64, '0');
+
+allowance = 600000n;
+await refused('increaseApproval: a compliant increment on top of a compliant allowance refuses when the total exceeds the cap',
+  nextToken(), incApproval(600000n), /increaseApproval\) of 600000 base units would leave a standing allowance of 1200000 .* above AGENTWALLET_MAX_TX_TOKEN/);
+
+allowance = 1000000n;
+await refused('increaseApproval: an allowance already at the cap refuses any increment',
+  nextToken(), incApproval(1n), /standing allowance of 1000001/);
+
+allowance = 300000n;
+await passedGuard('increaseApproval: an increment whose total stays within the cap passes the guard',
+  nextToken(), incApproval(600000n));
+
+allowanceFails = true;
+await refused('increaseApproval: an allowance that cannot be read refuses instead of assuming zero',
+  nextToken(), incApproval(1n), /could not read the current allowance/);
+allowanceFails = false;
+
+await refused('increaseApproval: an oversized increment still refuses on its own',
+  nextToken(), incApproval(2000000n), /exceeds/);
+allowance = 0n;
+
 console.log('\nAGENTWALLET_TOKEN_DECIMALS pins decimals ahead of the RPC\n');
 
 {

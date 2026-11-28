@@ -29,10 +29,10 @@ export const PolicySchema = z.object({
   budget: Window.optional(),
   /** Rolling budgets for the chain's own coin, keyed by chain id, in that coin's units. */
   native_budget: z.record(z.string().regex(/^\d+$/), Window).optional(),
-  /** What to do with a spend the budget cannot price (a token outside the registry). Default refuse when a budget is set. */
+  /** What to do with a spend no dollar limit can price (a token outside the registry, the chain's own coin with no native_budget). Default refuse when a budget or a per_host entry is set. */
   unpriced_spends: z.enum(['refuse', 'allow']).optional(),
   hosts: z.object({ allow: z.array(HostPattern).max(500).optional(), deny: z.array(HostPattern).max(500).optional() }).strict().optional(),
-  /** Per-host ceilings for x402 payments, dollar units. */
+  /** Per-host ceilings for x402 payments, dollar units. Every entry that matches a host binds it; a "*.example.com" entry is one ceiling shared by all its subdomains. */
   per_host: z.record(HostPattern, z.object({ daily: Dec.optional(), monthly: Dec.optional(), per_payment: Dec.optional() }).strict()).optional(),
   recipients: z.object({ allow: z.array(Address).max(1000).optional(), deny: z.array(Address).max(1000).optional() }).strict().optional(),
   chains: z.object({ allow: z.array(z.number().int().positive()).max(100).optional() }).strict().optional(),
@@ -214,6 +214,43 @@ export function unknownCallAllowed(p: Policy, chainId: number, to: string, selec
   };
 }
 
+/**
+ * May the wallet send a priced shape that names its token in the calldata
+ * (Aave Pool.withdraw) to this contract? The table can price the words, but
+ * it cannot tell that the contract reading them is the pool the shape belongs
+ * to: the token is whatever the first word says, so one selector was a call
+ * the policy accepted at every contract on the chain, under unknown_calls
+ * "refuse", booked at whatever amount the words named, zero included
+ * (reported privately 2026-11-28, 1.14.16). The contract is the operator's to
+ * vouch for, exactly as for calldata the table cannot price. Permit2 is not
+ * asked this: it is one known address per chain.
+ */
+export function namedTokenCallAllowed(p: Policy, chainId: number, to: string, what: string): { ok: true } | { ok: false; reason: string } {
+  if (p.contracts?.allow?.some(e => contractRefMatches(e, chainId, to))) return { ok: true };
+  if ((p.unknown_calls ?? 'refuse') === 'allow') return { ok: true };
+  return {
+    ok: false,
+    reason: `policy: ${what} names its token in the calldata, so the policy can price the call only at a contract the operator has vouched for, and ${to} on chain ${chainId} is not in contracts.allow; ` +
+      `refused rather than priced on the calldata's own word. The operator can add "${chainId}:${to}" to contracts.allow, or set unknown_calls to "allow".`,
+  };
+}
+
+/**
+ * What becomes of a spend no dollar limit can price when the operator has not
+ * said: refused wherever the policy sets a dollar limit, a budget or a
+ * per_host entry, and allowed where it sets none. Until 1.14.16 only a budget
+ * counted, so a policy of per_host ceilings alone let a native or
+ * non-registry payment to a host with a ceiling through uncounted, against
+ * the 1.14.10 rule that a per-host ceiling refuses what it cannot price
+ * (reported privately 2026-11-28). The ledger applies the rule only where a
+ * limit applies: a per_host entry binds x402 payments to the hosts it
+ * matches, so a transfer, or a payment to a host with no entry, is not
+ * refused by it.
+ */
+export function unpricedRule(p: Policy): 'refuse' | 'allow' {
+  return p.unpriced_spends ?? (p.budget || Object.keys(p.per_host || {}).length > 0 ? 'refuse' : 'allow');
+}
+
 export function chainAllowed(p: Policy, chainId: number): { ok: true } | { ok: false; reason: string } {
   if (p.chains?.allow && !p.chains.allow.includes(chainId)) return { ok: false, reason: `policy does not allow chain ${chainId}: it is not in chains.allow.` };
   return { ok: true };
@@ -231,9 +268,32 @@ export function assetAllowed(p: Policy, chainId: number, asset: string): { ok: t
   return hit ? { ok: true } : { ok: false, reason: `policy does not allow asset ${want} on chain ${chainId}: it is not in assets.allow.` };
 }
 
-export function perHostRule(p: Policy, host: string): { pattern: string; daily?: string; monthly?: string; per_payment?: string } | null {
-  for (const [pattern, rule] of Object.entries(p.per_host || {})) if (hostMatches(pattern, host)) return { pattern, ...rule };
-  return null;
+export type HostRule = { pattern: string; daily?: string; monthly?: string; per_payment?: string };
+
+/**
+ * Every per_host entry that matches the host, in the file's order. All of
+ * them bind: an exact entry and a wildcard entry that both match are two
+ * ceilings on the same payment, and the ledger sums each over the hosts its
+ * own pattern matches, so "*.example.com" is one ceiling shared by every
+ * subdomain. Until 1.14.16 only the first match applied (a stricter entry
+ * listed after a wildcard was never enforced) and a wildcard was summed per
+ * exact host, so each subdomain had the whole ceiling to itself and whoever
+ * serves a wildcard DNS zone has as many subdomains as they like (reported
+ * privately 2026-11-27).
+ */
+export function perHostRules(p: Policy, host: string): HostRule[] {
+  const out: HostRule[] = [];
+  for (const [pattern, rule] of Object.entries(p.per_host || {})) if (hostMatches(pattern, host)) out.push({ pattern, ...rule });
+  return out;
+}
+
+/** The lowest per_payment among the entries that match the host, with the pattern that set it; null when none sets one. */
+export function perPaymentLimit(p: Policy, host: string): { pattern: string; per_payment: string } | null {
+  let low: { pattern: string; per_payment: string } | null = null;
+  for (const r of perHostRules(p, host)) {
+    if (r.per_payment && (!low || units(r.per_payment) < units(low.per_payment))) low = { pattern: r.pattern, per_payment: r.per_payment };
+  }
+  return low;
 }
 
 export function toolAllowed(p: Policy, name: string): boolean {
@@ -269,7 +329,7 @@ export function describePolicy(lp: LoadedPolicy): Record<string, unknown> {
     name: p.name ?? null,
     budget: p.budget ?? null,
     native_budget: p.native_budget ?? null,
-    unpriced_spends: p.unpriced_spends ?? (p.budget ? 'refuse' : 'allow'),
+    unpriced_spends: unpricedRule(p),
     hosts: p.hosts ?? null,
     per_host: p.per_host ?? null,
     recipients: p.recipients ? { allow: p.recipients.allow?.length ?? null, deny: p.recipients.deny?.length ?? null } : null,

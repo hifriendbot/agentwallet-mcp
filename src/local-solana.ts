@@ -21,11 +21,12 @@ import {
   Transaction,
   TransactionInstruction,
   LAMPORTS_PER_SOL,
+  SendTransactionError,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { lookupTrustedDecimals } from './x402-payment.js';
 import { openKeyfile } from './keyfile.js';
-import { markMaybeLive, isMaybeLive } from './maybe-live.js';
+import { markMaybeLive, isMaybeLive, connectionNeverMade } from './maybe-live.js';
 
 /* ── Program IDs ─────────────────────────────────────────────────── */
 
@@ -262,7 +263,21 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
   tx.sign(payer);
   if (!tx.signature) throw new Error('The transaction could not be signed.');
   const local = bs58.encode(tx.signature);
-  const reported = await conn.sendRawTransaction(tx.serialize());
+  let reported: string;
+  try {
+    reported = await conn.sendRawTransaction(tx.serialize());
+  } catch (e) {
+    // The signed bytes were handed to the node. Unless its answer proves it
+    // did not take them, the transaction may be on its way, and the spend
+    // stays counted with its signature in the error. Until 1.14.16 every
+    // failure here was thrown unmarked, so a 502 or a dropped connection after
+    // the node had forwarded the transaction voided the reservation and
+    // restored the budget for a transfer that was live (reported privately
+    // 2026-11-28). The EVM signer has marked this step since 1.14.3.
+    if (classifyBroadcastFailure(e) !== 'unknown') throw e;
+    const why = (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
+    throw markMaybeLive(new Error(`Transaction ${local} was signed and handed to the node, which did not answer for it (${why}). It MAY be live: check the signature on an explorer before retrying, since a retry is a second transfer.`));
+  }
   // Marked, not worded: the ledger keeps the spend counted because of the marker, never because of the text (1.14.3).
   const after = (what: string) => markMaybeLive(new Error(`Transaction ${local} was BROADCAST but ${what}. Check it on an explorer before retrying: a retry is a second transfer.`));
   if (reported !== local) throw after(`the RPC answered with a different signature (${String(reported).slice(0, 90)}), so the node cannot be trusted about its fate`);
@@ -277,6 +292,26 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
   }
   if (result.value.err) throw after(`it failed on chain: ${JSON.stringify(result.value.err)}`);
   return local;
+}
+
+/**
+ * What a failed sendRawTransaction proves about the signed transaction.
+ *
+ * - 'refused': the node answered and said no. A JSON-RPC error is its own
+ *   refusal (the preflight simulation failed, the blockhash is unknown, the
+ *   node is unhealthy), and an HTTP 4xx is the provider turning the request
+ *   away (a bad key, a rate limit). Nothing was forwarded, so the reservation
+ *   is released, as a custodian's 4xx releases one in hosted mode.
+ * - 'never-sent': the connection was never made.
+ * - 'unknown': everything else, a 5xx, a timeout, a reset, an answer that
+ *   does not parse. The node had the bytes and may have forwarded them.
+ */
+export function classifyBroadcastFailure(e: unknown): 'refused' | 'never-sent' | 'unknown' {
+  if (e instanceof SendTransactionError) return 'refused';
+  if (connectionNeverMade(e)) return 'never-sent';
+  // web3.js reports a non-2xx as "<status> <statusText>: <body>".
+  if (e instanceof Error && /^4\d\d[ :]/.test(e.message)) return 'refused';
+  return 'unknown';
 }
 
 /* ── Reads ───────────────────────────────────────────────────────── */
@@ -487,7 +522,8 @@ export async function localSplTransfer(
   to: string,
   rawAmount: string,
   decimals: number,
-  chainId = 900
+  chainId = 900,
+  rentReserved?: bigint
 ): Promise<LocalSolResult> {
   const conn = connection(chainId);
   // The cluster is verified before the cap reads decimals from it, so the
@@ -508,6 +544,19 @@ export async function localSplTransfer(
   const recipient = new PublicKey(to);
   await assertRecipientIsWallet(conn, recipient);
   const { tokenProgram, destAta, rent } = await destinationAccount(conn, mint, recipient);
+  // The policy read this account before it reserved the spend, and this is a
+  // second reading, several RPC round trips later. An account that was there
+  // then and is gone now (its owner can close it at will) would be created
+  // here on rent the ledger never counted: 0.002 SOL a time past
+  // native_budget with no line written (reported privately 2026-11-28,
+  // 1.14.16). The signer creates the account only on rent that was reserved.
+  if (rentReserved !== undefined && rent > rentReserved) {
+    throw new Error(
+      `Refusing to send: the recipient's token account ${destAta.toBase58()} ` +
+      (rentReserved === 0n ? 'existed when the spend was checked against the policy and is gone now' : 'needs more rent now than when the spend was checked against the policy') +
+      `, so creating it would cost ${rent} lamports where ${rentReserved} were reserved. Nothing was signed. Send again to have the rent counted.`
+    );
+  }
 
   const sourceAta = associatedTokenAddress(payer.publicKey, mint, tokenProgram);
 
@@ -538,9 +587,10 @@ export async function localSplTransfer(
 
 /**
  * The recipient's associated account for a mint, and the rent the payer funds
- * when it has to be created: 0 when it already exists. One reading shared by
+ * when it has to be created: 0 when it already exists. One function shared by
  * the send and by the policy's reservation, so the ledger line and the
- * instruction carry the same figure.
+ * instruction are computed the same way; they are two readings, and the send
+ * is refused when its own needs more rent than the policy's reserved.
  *
  * The associated-account program creates into an address that already holds
  * plain SOL (system-owned, no data): it tops up the rent, allocates and

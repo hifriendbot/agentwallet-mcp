@@ -409,6 +409,14 @@ const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '
    two shapes are NFT calls and refused the same way. */
 const ERC721_SHARED_SELECTORS = new Set(['23b872dd', '095ea7b3']);
 
+/* Approvals that ADD to the standing allowance instead of setting it:
+   increaseAllowance and the legacy StandardToken increaseApproval. The cap is
+   compared with the allowance the call leaves behind, not with the increment.
+   increaseApproval was priced from 1.14.10 on but left out of that check, so
+   repeated cap-sized calls stacked an allowance of any size (reported
+   privately 2026-11-27, 1.14.16). */
+const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
+
 /**
  * Calls the token cap knows how to price: which calldata word holds the
  * amount, and (for Permit2) which holds the token, since there `to` is
@@ -564,12 +572,12 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     );
   }
 
-  // increaseAllowance ADDS to what a spender may already pull. Checking the
+  // increaseAllowance and increaseApproval ADD to what a spender may already pull. Checking the
   // increment alone let two individually compliant calls leave a standing
   // allowance above the cap (2026-09-28 report), so the resulting total is
   // what gets checked, and an allowance that cannot be read refuses rather
   // than assumes zero. approve() is absolute and needs no read.
-  if (selector === '39509351') {
+  if (ADDITIVE_APPROVAL_SELECTORS.has(selector)) {
     const spenderWord = wordAt(0);
     if (spenderWord.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (spender word has ${spenderWord.length / 2} bytes, expected 32).`);
     const spender = ('0x' + spenderWord.slice(24)) as Address;
