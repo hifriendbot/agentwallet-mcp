@@ -221,7 +221,10 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * `calledAs` is set beside it when nothing identifies that contract: Permit2
  * is one known address per chain, but Pool.withdraw is priced on its words at
  * whatever contract it is sent to, so under a policy the contract must be one
- * the operator listed (reported privately 2026-11-28, 1.14.16).
+ * the operator listed (reported privately 2026-11-28, 1.14.16). Both are set
+ * from the layout, not from a comparison of the token word with the target:
+ * a call that named its own target as the token was otherwise let past that
+ * listing (reported privately 2026-11-30, 1.14.18).
  */
 type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
@@ -381,8 +384,12 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       // recognised: the contract keeps whatever rides along. It is a second
       // spend, native, to the contract (reported privately 2026-10-23, 1.14.4).
       const carried = BigInt(value) > 0n ? { raw: value, to } : undefined;
-      // Set on every priced shape whose token is not the contract called.
-      const called = token.toLowerCase() === to.toLowerCase() ? {} : { called: to, ...(layout.permit2Only ? {} : { calledAs: layout.what }) };
+      // Set on every priced shape that reads its token from a calldata word,
+      // whatever that word says. Until 1.14.18 it was left out when the word
+      // was the called contract itself, so Pool.withdraw naming its own
+      // target skipped the contracts.allow check below and passed at every
+      // contract on the chain (reported privately 2026-11-30).
+      const called = layout.tokenIndex === undefined ? {} : { called: to, ...(layout.permit2Only ? {} : { calledAs: layout.what }) };
       if (layout.operator) {
         // setApprovalForAll(operator, false) takes a grant away and moves
         // nothing: a zero-value call to the collection, reserving nothing.
@@ -1588,7 +1595,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.17',
+    version: '1.14.18',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
