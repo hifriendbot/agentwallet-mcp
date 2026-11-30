@@ -101,7 +101,16 @@ export function parsePolicy(text: string): Policy {
     throw new Error(`policy field ${first.path.join('.') || '(root)'}: ${first.message}`);
   }
   const p = r.data;
-  for (const [k, v] of Object.entries(p.native_budget || {})) if (!v.daily && !v.monthly && !v.total) throw new Error(`policy field native_budget.${k}: set daily, monthly or total.`);
+  for (const [k, v] of Object.entries(p.native_budget || {})) {
+    // A chain's budget is looked up by the id's plain decimal spelling, so a
+    // key written "08453" parsed, was reported by spend_policy and bounded
+    // nothing: the lookup asked for "8453" and found no entry (reported
+    // privately 2026-11-30, 1.14.17). A key that is not the canonical
+    // spelling of a chain id stops the server, like any other field that
+    // would otherwise run unbounded.
+    if (!/^[1-9]\d*$/.test(k) || !Number.isSafeInteger(Number(k))) throw new Error(`policy field native_budget.${k}: the key must be the chain id in plain decimal with no leading zeros (for example "8453"); written any other way the budget would match no chain.`);
+    if (!v.daily && !v.monthly && !v.total) throw new Error(`policy field native_budget.${k}: set daily, monthly or total.`);
+  }
   if (p.approval?.above && p.approval?.max && units(p.approval.max) < units(p.approval.above)) throw new Error('policy field approval.max: must be at least approval.above.');
   if (p.tools?.allow && p.tools?.deny) throw new Error('policy field tools: use allow or deny, not both.');
   if (p.hosts?.allow && p.hosts.allow.length === 0) throw new Error('policy field hosts.allow: an empty allow list would refuse every host; remove it or list hosts.');

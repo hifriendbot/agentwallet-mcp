@@ -112,7 +112,7 @@ export interface Limits {
   usd?: { daily?: string; monthly?: string; total?: string };
   native?: { daily?: string; monthly?: string; total?: string };
   /** Every per_host entry that matches the spend's host (policy.perHostRules); each is checked against the sum over the hosts its own pattern matches. */
-  hosts?: Array<{ pattern: string; daily?: string; monthly?: string }>;
+  hosts?: Array<{ pattern: string; daily?: string; monthly?: string; per_payment?: string }>;
   unpriced: 'refuse' | 'allow';
 }
 
@@ -312,6 +312,21 @@ export class Ledger {
   private evaluate(input: ReserveInput, limits: Limits, nowMs: number): { ok: true } | { ok: false; reason: string } {
     if (this.integrity) return { ok: false, reason: `The ledger at ${this.path} is not intact (${this.integrity}); every spend is refused until the operator has looked at it.` };
     const amount18 = rawToUnits(input.raw, input.decimals);
+    // The per_host entries that bind this spend as a payment to its host. The
+    // rent line of an SPL payment carries the host for the record but is paid
+    // to the recipient's token account, not to the host, so no host ceiling
+    // is asked about it; native_budget counts it, as before.
+    const hostRules = input.host && input.method !== 'rent' ? (limits.hosts ?? []) : [];
+    if (input.asset === '' && hostRules.length && limits.unpriced === 'refuse') {
+      // A per_host ceiling is in dollars and the host names the asset it is
+      // paid in. Until 1.14.17 a chain with a native_budget entry skipped
+      // this refusal, so a host under a ceiling of 0.25 a payment and 2 a day
+      // that asked for the chain's coin was held by native_budget alone, and
+      // its per_payment figure was compared with the coin amount as if a coin
+      // were a dollar (reported privately 2026-11-30). native_budget counts
+      // the coin; it cannot stand in for a ceiling in dollars on one host.
+      return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is the chain's own coin, which the dollar ceiling per_host["${hostRules[0].pattern}"] cannot price; refused (set unpriced_spends to "allow" in the policy to let hosts with a ceiling be paid in assets the ceiling cannot price; native_budget.${input.chainId} still counts the coin). Nothing was signed.` };
+    }
     if (input.asset === '') {
       // The chain's own coin is counted by native_budget alone; the dollar
       // budget has no price for it. Until 1.14.10 a chain with no
@@ -329,6 +344,20 @@ export class Ledger {
     } else if (input.usd === null) {
       if (limits.unpriced === 'refuse' && (limits.usd || limits.hosts?.length)) {
         return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is not a registry stablecoin, so the dollar budget cannot count it; refused (set unpriced_spends to "allow" in the policy to let such spends through uncounted).` };
+      }
+    }
+    // per_payment binds every spend that names the host, here, where every
+    // path reserves. It used to be checked by pay_x402 alone, so the hosted
+    // 402 auto-pay, which reaches the ledger through /send, paid the API host
+    // up to AGENTWALLET_MAX_AUTOPAY whatever the entry said (reported
+    // privately 2026-11-30, 1.14.17). A spend no dollar figure can price
+    // gets here only under unpriced_spends "allow", and is then compared in
+    // its own units, as pay_x402 has always done.
+    for (const rule of hostRules) {
+      if (!rule.per_payment) continue;
+      const asked = input.usd !== null ? units(input.usd) : amount18;
+      if (asked > units(rule.per_payment)) {
+        return { ok: false, reason: `policy per_host["${rule.pattern}"].per_payment is ${rule.per_payment}, below the ${human(asked)} ${input.assetLabel} of this payment; refused. Nothing was signed. Only the operator can raise it.` };
       }
     }
     if (input.usd !== null) {

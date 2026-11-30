@@ -129,7 +129,7 @@ check('the ledger refuses an unpriced spend to a host with a ceiling, and does n
   const L = new Ledger(join(dir, 'a-unit-ledger.jsonl'));
   const native = (host) => ({ tool: 't', mode: 'hosted', wallet: '1', chainId: 8453, asset: '', assetLabel: 'ETH', raw: '250000000000000000', decimals: 18, usd: null, to: DEAD, host, resource: null, method: 'native' });
   const limits = (host) => ({ usd: p.budget, native: undefined, hosts: host ? perHostRules(p, host) : [], unpriced: 'refuse' });
-  assert.match(L.check(native('api.example.com'), limits('api.example.com')).reason, /no native_budget\.8453; refused/);
+  assert.match(L.check(native('api.example.com'), limits('api.example.com')).reason, /the dollar ceiling per_host\["api\.example\.com"\] cannot price; refused/); // worded for the host since 1.14.17
   assert.equal(L.check(native('other.example.org'), limits('other.example.org')).ok, true, 'a host with no entry has no ceiling to protect');
   assert.equal(L.check(native(null), limits(null)).ok, true, 'a plain transfer is not an x402 payment');
 });
@@ -161,7 +161,7 @@ check('a per_host-only policy reports unpriced_spends "refuse"', () => {
   assert.equal(sp.policy.unpriced_spends, 'refuse');
 });
 check('a native 402 fee to a host with a dollar ceiling is refused, and nothing is paid', () => {
-  assert.match(rawText(byId(aRefused)), /no native_budget\.8453; refused/, rawText(byId(aRefused)));
+  assert.match(rawText(byId(aRefused)), /the dollar ceiling per_host\["127\.0\.0\.1"\] cannot price; refused/, rawText(byId(aRefused)));
   assert.equal(feesAfterRefused, 0, 'no fee may reach the custodian');
   assert.equal(ledgerOf(perHostOnly).spentNative(8453).daily, 0n);
 });
@@ -169,10 +169,15 @@ check('control: the same policy with unpriced_spends "allow" pays it, as the ope
   assert.match(rawText(byId(aAllowed)), /autopay_payment/, rawText(byId(aAllowed)));
   assert.equal(feesAfterAllowed - feesAfterRefused, 1);
 });
-check('control: with native_budget for the chain the fee is counted there: 0.25 fits 0.3 once, not twice', () => {
-  assert.match(rawText(byId(aNative1)), /autopay_payment/, rawText(byId(aNative1)));
-  assert.match(rawText(byId(aNative2)), /native_budget\.8453 daily budget of 0\.3 would be exceeded/, rawText(byId(aNative2)));
-  assert.equal(feesAfterNative - feesAfterAllowed, 1);
+// Until 1.14.17 native_budget for the chain let this fee through, counted
+// there. A dollar ceiling on the host is not answered by a budget in the coin
+// (reported privately 2026-11-30): the host is refused the coin unless
+// unpriced_spends is "allow". test/audit-11417.test.mjs covers the rule and
+// its controls.
+check('since 1.14.17: native_budget for the chain does not stand in for the host\'s dollar ceiling; the fee is refused both times', () => {
+  assert.match(rawText(byId(aNative1)), /the dollar ceiling per_host\["127\.0\.0\.1"\] cannot price; refused/, rawText(byId(aNative1)));
+  assert.match(rawText(byId(aNative2)), /the dollar ceiling per_host\["127\.0\.0\.1"\] cannot price; refused/, rawText(byId(aNative2)));
+  assert.equal(feesAfterNative - feesAfterAllowed, 0);
 });
 check('control: a policy with no budget and no per_host entry still lets a native fee through', () => {
   assert.match(rawText(byId(aLists)), /autopay_payment/, rawText(byId(aLists)));

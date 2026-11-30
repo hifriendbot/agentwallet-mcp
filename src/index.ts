@@ -61,6 +61,7 @@ import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upt
 import { WRAPPED_NATIVE, wrappedNativeAddress } from './wrapped-native.js';
 import {
   buildUptoAuthorization, uptoPayload, permit2AllowanceCalldata, permit2ApproveCalldata, decodeUint, permit2Address,
+  facilitatorAddressOf, X402_UPTO_PERMIT2_PROXY,
   type UptoPermit2Authorization,
 } from './x402-permit2.js';
 import { assessTokenRisk } from './token-risk.js';
@@ -449,8 +450,8 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     const t = targetAllowed(POL(), d.kind === 'approval' ? d.asset : d.to, chainId);
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
   }
-  if (d.kind === 'token' && d.asset) {
-    const t = targetAllowed(POL(), d.asset, chainId); // the token or vault being moved; contracts.deny binds it
+  if ((d.kind === 'token' || d.kind === 'spl') && d.asset) {
+    const t = targetAllowed(POL(), d.asset, chainId); // the token, vault or SPL mint being moved; contracts.deny binds it (a mint since 1.14.17)
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
   }
   if (d.carried) {
@@ -473,6 +474,32 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     const u = unknownCallAllowed(POL(), chainId, d.to, d.unknown);
     if (!u.ok) throw new Error(u.reason + ' Nothing was signed.');
   }
+}
+
+/**
+ * The contracts an x402 payment names, against the deny lists. A signed
+ * payment (EIP-3009 "exact", Permit2 "upto") never passes through /send, so
+ * assertSendTarget never saw it: a token in contracts.deny was refused on
+ * transfer_token and approve_token and still signed for by pay_x402, and so
+ * was an "upto" payment through a denied Permit2 (reported privately
+ * 2026-11-30, 1.14.17). For "upto" the signature also names the x402 proxy
+ * that spends it and the facilitator allowed to settle it; a deny entry on
+ * either refuses the payment. payTo is a funds destination and is checked as
+ * a recipient where the spend is reserved.
+ */
+function paymentTargetsAllowed(chainId: number, token: string, option: X402Requirement, isUpto: boolean): { ok: true } | { ok: false; reason: string } {
+  if (!token) return { ok: true };
+  const targets = [token];
+  if (isUpto) {
+    targets.push(permit2Address(chainId), X402_UPTO_PERMIT2_PROXY);
+    const facilitator = facilitatorAddressOf(option);
+    if (facilitator) targets.push(facilitator);
+  }
+  for (const t of targets) {
+    const r = targetAllowed(POL(), t, chainId);
+    if (!r.ok) return r;
+  }
+  return { ok: true };
 }
 
 /**
@@ -1561,7 +1588,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.16',
+    version: '1.14.17',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2341,6 +2368,30 @@ async function signPermit2(walletId: number, chainId: number, auth: UptoPermit2A
   return sig;
 }
 
+/**
+ * The Permit2 approval an "upto" payment needs before it can settle, sent
+ * under the reservation that payment already holds (1.14.17). The body is
+ * decoded and list-checked exactly as api() would (the deny lists, the asset
+ * list, Permit2 as the spender against the recipient lists) and must decode
+ * as an approval of this token to this chain's Permit2 for exactly the
+ * payment's maximum; only the second reservation is left out, so it goes
+ * through apiInner, as the hosted 402 retry does. The local caps and the
+ * hosted signer still judge the transaction on their own terms. Returns the
+ * transaction hash.
+ */
+async function sendPermit2ApprovalFor(walletId: number, chainId: number, token: string, rawAmount: string, headers: Record<string, string>): Promise<string> {
+  const body = { to: token, value: '0', data: permit2ApproveCalldata(rawAmount, chainId), chain_id: chainId };
+  const d = await describeSend(body, chainId);
+  const exact = d.kind === 'approval' && !d.unbounded && !d.carried && !d.called
+    && d.asset.toLowerCase() === token.toLowerCase() && d.to.toLowerCase() === permit2Address(chainId).toLowerCase() && BigInt(d.raw) === BigInt(rawAmount);
+  if (!exact) throw new Error('x402 upto: the Permit2 approval for this payment did not decode as an approval of exactly its maximum to Permit2; refused. Nothing was signed.');
+  assertSendTarget(d, chainId);
+  for (const r of [assetAllowed(POL(), chainId, d.asset), recipientAllowed(POL(), d.to)]) if (!r.ok) throw new Error(r.reason + ' Nothing was signed.');
+  const out = (await apiInner(`/wallets/${walletId}/send`, 'POST', body, headers)) as { tx_hash?: unknown; chain_id?: unknown };
+  if (typeof out?.chain_id === 'number' && out.chain_id !== chainId) console.error(`[agentwallet] Permit2 approval: CHAIN MISMATCH: asked for chain ${chainId}, the API host reports chain ${out.chain_id}.`);
+  return typeof out?.tx_hash === 'string' ? out.tx_hash : '';
+}
+
 // ─── Tool: pay_x402 ─────────────────────────────────────────────
 
 tool(
@@ -2558,7 +2609,8 @@ tool(
       const hostRule = hostAllowed(POL(), payHost);
       const perPay = hostLimit && amount18 > policyUnits(hostLimit.per_payment)
         ? `policy per_host["${hostLimit.pattern}"].per_payment is ${hostLimit.per_payment}, below the ${amount} ${tokenLabel} this endpoint asks; refused. Only the operator can raise it.` : null;
-      const v = !hostRule.ok ? hostRule : perPay ? { ok: false as const, reason: perPay } : spendVerdict(policyInput);
+      const targets = paymentTargetsAllowed(chainId, tokenAddress, option, isUpto);
+      const v = !hostRule.ok ? hostRule : perPay ? { ok: false as const, reason: perPay } : !targets.ok ? targets : spendVerdict(policyInput);
       if (!v.ok) {
         return jsonResponse({
           status: 402, payment_required: true, payment_made: false, policy_refusal: true,
@@ -2679,7 +2731,8 @@ tool(
     let authorizationReused = false;
     let ledgerSeq: number | null = null;
     let signedOk = false;
-    const skipCtx = { ...skip, 'X-AGW-CTX': JSON.stringify({ tool: 'pay_x402', host: payHost, resource: policyInput.resource, method: policyInput.method }) };
+    let approvalMaybeLive = false;
+    const skipCtx ={ ...skip, 'X-AGW-CTX': JSON.stringify({ tool: 'pay_x402', host: payHost, resource: policyInput.resource, method: policyInput.method }) };
 
     // The resource is the whole URL including its query: /buy?id=1 and /buy?id=2
     // are different purchases, and reusing the first signature for the second
@@ -2738,24 +2791,38 @@ tool(
         payer = await payerAddress(wallet_id);
         payerDelegationInfo = await payerDelegation(chainId, payer);
         const allowance = decodeUint(await ethCallHex(chainId, tokenAddress, permit2AllowanceCalldata(payer, chainId)));
-        if (allowance < BigInt(rawAmount)) {
-          if (process.env.AGENTWALLET_PERMIT2_AUTO_APPROVE === '1' && assetPolicy.via === 'stablecoin') {
-            // Approve exactly this payment's maximum, never unlimited (2026-10-04 audit).
-            const r = (await api(`/wallets/${wallet_id}/send`, 'POST', { to: tokenAddress, value: '0', data: permit2ApproveCalldata(rawAmount, chainId), chain_id: chainId }, skip)) as { tx_hash?: string };
-            permit2ApprovalTx = String(r?.tx_hash || '');
-            await new Promise(res => setTimeout(res, 4000));
-          } else {
-            return jsonResponse({
-              status: 402, payment_required: true, payment_made: false, permit2_approval_needed: true,
-              token: tokenLabel, token_address: tokenAddress, chain_id: chainId, payer, permit2: permit2Address(chainId),
-              error: `This endpoint uses the x402 "upto" scheme, which settles through Permit2. Wallet ${payer} has not approved ` +
-                `${tokenLabel} to Permit2 on chain ${chainId}. Call approve_permit2 once for this token (a normal transaction that needs gas), ` +
-                `then call pay_x402 again.` + (assetPolicy.via === 'stablecoin' ? ' The operator may instead set AGENTWALLET_PERMIT2_AUTO_APPROVE=1 (registry stablecoins only); that is the operator\'s setting, not the agent\'s.' : ''),
-            });
-          }
+        const needsApproval = allowance < BigInt(rawAmount);
+        if (needsApproval && !(process.env.AGENTWALLET_PERMIT2_AUTO_APPROVE === '1' && assetPolicy.via === 'stablecoin')) {
+          return jsonResponse({
+            status: 402, payment_required: true, payment_made: false, permit2_approval_needed: true,
+            token: tokenLabel, token_address: tokenAddress, chain_id: chainId, payer, permit2: permit2Address(chainId),
+            error: `This endpoint uses the x402 "upto" scheme, which settles through Permit2. Wallet ${payer} has not approved ` +
+              `${tokenLabel} to Permit2 on chain ${chainId}. Call approve_permit2 once for this token (a normal transaction that needs gas), ` +
+              `then call pay_x402 again.` + (assetPolicy.via === 'stablecoin' ? ' The operator may instead set AGENTWALLET_PERMIT2_AUTO_APPROVE=1 (registry stablecoins only); that is the operator\'s setting, not the agent\'s.' : ''),
+          });
         }
         uptoAuth = buildUptoAuthorization(payer, option);
-        ledgerSeq = reserveSpend({ ...policyInput, method: 'permit2', proof: { nonce: uptoAuth.nonce } }); // budget reserved before the signature exists
+        ledgerSeq = reserveSpend({ ...policyInput, method: 'permit2', proof: { nonce: uptoAuth.nonce } }); // budget reserved before the signature exists, and before any approval is broadcast
+        if (needsApproval) {
+          // The automatic approval is for exactly this payment's maximum, never
+          // unlimited (2026-10-04 audit), and is sent under the reservation the
+          // payment holds. It used to go out through api() first, which
+          // reserved it as a spend of its own, and the payment was reserved
+          // after it: one payment counted twice, and with room in the budget
+          // for it once but not twice the approval was broadcast, paid gas and
+          // used the budget, and the payment it was for was then refused
+          // (reported privately 2026-11-30, 1.14.17). Now the payment is
+          // reserved first, so nothing is broadcast for a payment the budget
+          // refuses, and the pair is one line in the ledger.
+          try {
+            permit2ApprovalTx = await sendPermit2ApprovalFor(wallet_id, chainId, tokenAddress, rawAmount, skip);
+          } catch (e) {
+            // An approval that may be on chain keeps the payment's line counted.
+            if (isMaybeLive(e)) { approvalMaybeLive = true; LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment may be live: ${(e as Error).message}`); }
+            throw e;
+          }
+          await new Promise(res => setTimeout(res, 4000));
+        }
         const signature = await signPermit2(wallet_id, chainId, uptoAuth, approvalUsed);
         const payload = buildPaymentPayloadRaw(x402Version, option, uptoPayload(uptoAuth, signature), paymentInfo.resource, paymentInfo.extensions);
         const h = paymentHeaderFor(x402Version, payload);
@@ -2802,7 +2869,7 @@ tool(
       }
     } catch (e) {
       // Reserved but never signed: the budget gets it back. (A broadcast path reserves inside api() and voids itself.)
-      if (ledgerSeq !== null && !signedOk && !authorizationReused) LEDGER.void(ledgerSeq, (e as Error).message);
+      if (ledgerSeq !== null && !signedOk && !authorizationReused && !approvalMaybeLive) LEDGER.void(ledgerSeq, (e as Error).message);
       throw e;
     } finally {
       releaseSigning();
@@ -2988,7 +3055,7 @@ tool(
     'this call reports that and spends nothing. Kept so existing agent configurations do not break.',
   {
     count: z.number().int().min(100).default(1000)
-      .describe('Number of verification credits to purchase (min 100, default 1000)'),
+      .describe('Ignored: there is nothing to purchase. Accepted so existing calls do not fail.'),
   },
   async ({ count }) => {
     const data = await api('/billing/verification-credits', 'POST', { count });
@@ -3310,6 +3377,8 @@ tool(
       if (!hostRule.ok) refusals.push(hostRule.reason);
       const hostLimit = perPaymentLimit(POL(), host);
       if (hostLimit && a18 > policyUnits(hostLimit.per_payment)) refusals.push(`policy per_host["${hostLimit.pattern}"].per_payment is ${hostLimit.per_payment}, below this price.`);
+      const targets = paymentTargetsAllowed(chainId, tokenAddress, option, option.scheme === 'upto');
+      if (!targets.ok) refusals.push(targets.reason);
       const v = spendVerdict({
         tool: 'quote_x402', mode: anyLocalMode() ? 'local' : 'hosted', wallet: anyLocalMode() ? 'local' : '?', chainId, asset: tokenAddress, assetLabel: tokenLabel,
         raw: rawAmount, decimals: trustedDecimals, usd: usdOf(chainId, tokenAddress, rawAmount, trustedDecimals), to: String(option.payTo), host, resource: authorizationResource(url),
