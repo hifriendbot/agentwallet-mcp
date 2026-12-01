@@ -422,8 +422,18 @@ const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
  * amount, and (for Permit2) which holds the token, since there `to` is
  * Permit2 itself rather than the token.
  */
-type CapLayout = { amountIndex: number; tokenIndex?: number; what: string; wrappedNativeOnly?: boolean };
+type CapLayout = { amountIndex: number; tokenIndex?: number; what: string; wrappedNativeOnly?: boolean; anyTarget?: boolean };
 const CAP_LAYOUTS: Record<string, CapLayout> = {
+  // Aave Pool.withdraw(asset, amount, to) redeems the wallet's own deposit and
+  // pays the underlying to `to`. No approval stands behind it, so the rule
+  // below that an ordinary contract call "can only pull what an approval
+  // already allows" does not hold for it: with the cap as the only guard, a
+  // position of any size went to any receiver. It is priced on the asset its
+  // first word names, at whatever non-token contract it is aimed at (anyTarget),
+  // as the spend policy has priced it since 1.14.10 (reported privately
+  // 2026-12-01, 1.14.19). An amount of uint256.max means "the whole position"
+  // and so is above every cap.
+  '69328dec': { amountIndex: 1, tokenIndex: 0, what: 'Aave withdrawal', anyTarget: true }, // withdraw(address,uint256,address)
   a9059cbb: { amountIndex: 1, what: 'token transfer' },                        // transfer(address,uint256)
   '23b872dd': { amountIndex: 2, what: 'token transfer' },                      // transferFrom(address,address,uint256)
   '095ea7b3': { amountIndex: 1, what: 'approval' },                            // approve(address,uint256)
@@ -490,8 +500,14 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
   const isPermit2 = to.toLowerCase() === PERMIT2 || to.toLowerCase() === permit2AddressFor(chainId);
   const layout = CAP_LAYOUTS[selector];
   const isWrappedNative = to.toLowerCase() === wrappedNativeAddress(chainId);
+  // An anyTarget layout names its token in a calldata word and is priced at a
+  // contract that demonstrably is not a token (a lending pool). Aimed at a
+  // token contract or at Permit2 it is unpriced calldata like any other, and
+  // is refused below exactly as before; an RPC that cannot say refuses too.
+  let targetProbe: DecimalsProbe | undefined;
+  if (layout?.anyTarget && !isPermit2) targetProbe = await probeTokenDecimals(chainId, to);
   const priced = layout
-    && (layout.tokenIndex === undefined || isPermit2)
+    && (layout.tokenIndex === undefined || (layout.anyTarget ? targetProbe === 'not-a-token' : isPermit2))
     && (!layout.wrappedNativeOnly || isWrappedNative);
 
   if (!priced) {
@@ -500,7 +516,7 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     // "Answered nonsense" and "could not ask" both refuse: the first is a
     // token with a broken or hostile decimals(), the second is no evidence at
     // all, and this guard does not allow on no evidence (2026-09-26 report).
-    const probe: DecimalsProbe = isPermit2 ? 'unusable' : await probeTokenDecimals(chainId, to);
+    const probe: DecimalsProbe = isPermit2 ? 'unusable' : (targetProbe ?? await probeTokenDecimals(chainId, to));
     if (probe !== 'not-a-token') {
       const why = probe === 'unreachable'
         ? `the RPC for chain ${chainId} could not be reached to classify the target, so the guard cannot tell a token from a router`
@@ -564,6 +580,12 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
   const [whole, frac = ''] = cap.split('.');
   const capRaw = BigInt(whole + frac.padEnd(decimals, '0').slice(0, decimals));
 
+  if (layout.anyTarget && amount === (1n << 256n) - 1n) {
+    throw new Error(
+      `Blocked by local guard: ${layout.what} with an amount of uint256.max asks for the whole position, which ` +
+      `AGENTWALLET_MAX_TX_TOKEN (${cap}) cannot bound. Name an explicit amount at or under the cap; the cap itself is the operator's to change.`
+    );
+  }
   if (amount > capRaw) {
     throw new Error(
       `Blocked by local guard: ${layout.what} of ${amount} base units exceeds ` +
