@@ -364,8 +364,13 @@ const PERMIT2_OTHER: Record<string, string> = {
    other is refused. `self`: these contracts read 0 or 2 in the recipient
    word as "the contract itself" and 1 as "the caller", so 1 is the wallet
    and is not a payout, and 0 and 2 are checked as the called contract,
-   which then holds the funds for whoever sweeps them. */
-type AccountWord = { what: string; index: number; role: string; grantIndex?: number; second?: { index: number; role: string }; head?: true; self?: true };
+   which then holds the funds for whoever sweeps them. `zeroSelf`: the
+   original V3 SwapRouter, the routers that copy it and the position manager
+   read only 0 that way. 1 and 2 are ordinary addresses to them, and until
+   1.14.21 the table gave them the SwapRouter02 reading, so a recipient word
+   of 1 passed unchecked on contracts that pay the literal address 0x...01
+   (reported privately 2026-12-02). */
+type AccountWord = { what: string; index: number; role: string; grantIndex?: number; second?: { index: number; role: string }; head?: true; self?: true; zeroSelf?: true };
 const ACCOUNT_WORDS: Record<string, AccountWord> = {
   '6e553f65': { what: 'ERC-4626 deposit', index: 1, role: 'receiver of the shares' },                         // deposit(uint256,address)
   '94bf804d': { what: 'ERC-4626 mint', index: 1, role: 'receiver of the shares' },                            // mint(uint256,address)
@@ -391,10 +396,10 @@ const ACCOUNT_WORDS: Record<string, AccountWord> = {
   c1ee2c18: { what: 'Compound transferAssetFrom', index: 1, role: 'receiver of the transferred position' },   // transferAssetFrom(address,address,address,uint256)
   '110496e5': { what: 'Compound allow', index: 0, role: 'account authorized to manage the positions of the wallet', grantIndex: 1 }, // allow(address,bool)
   // Uniswap V3 SwapRouter: the params struct is the one argument.
-  '414bf389': { what: 'Uniswap V3 exactInputSingle', index: 3, role: 'recipient of the swap', self: true },   // exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
-  db3e2198: { what: 'Uniswap V3 exactOutputSingle', index: 3, role: 'recipient of the swap', self: true },    // exactOutputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
-  c04b8d59: { what: 'Uniswap V3 exactInput', index: 2, role: 'recipient of the swap', head: true, self: true },   // exactInput((bytes,address,uint256,uint256,uint256))
-  f28c0498: { what: 'Uniswap V3 exactOutput', index: 2, role: 'recipient of the swap', head: true, self: true },  // exactOutput((bytes,address,uint256,uint256,uint256))
+  '414bf389': { what: 'Uniswap V3 exactInputSingle', index: 3, role: 'recipient of the swap', zeroSelf: true },   // exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
+  db3e2198: { what: 'Uniswap V3 exactOutputSingle', index: 3, role: 'recipient of the swap', zeroSelf: true },    // exactOutputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
+  c04b8d59: { what: 'Uniswap V3 exactInput', index: 2, role: 'recipient of the swap', head: true, zeroSelf: true },   // exactInput((bytes,address,uint256,uint256,uint256))
+  f28c0498: { what: 'Uniswap V3 exactOutput', index: 2, role: 'recipient of the swap', head: true, zeroSelf: true },  // exactOutput((bytes,address,uint256,uint256,uint256))
   // SwapRouter02: the same calls without the deadline, and its two V2 swaps.
   '04e45aaf': { what: 'Uniswap V3 exactInputSingle', index: 3, role: 'recipient of the swap', self: true },   // exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))
   '5023b4df': { what: 'Uniswap V3 exactOutputSingle', index: 3, role: 'recipient of the swap', self: true },  // exactOutputSingle((address,address,uint24,address,uint256,uint256,uint160))
@@ -427,7 +432,16 @@ const ACCOUNT_WORDS: Record<string, AccountWord> = {
   '5b0d5984': { what: 'V2 router removeLiquidityETHWithPermit (fee on transfer)', index: 4, role: 'receiver of the withdrawn assets' }, // removeLiquidityETHWithPermitSupportingFeeOnTransferTokens(address,uint256,uint256,uint256,address,uint256,bool,uint8,bytes32,bytes32)
   // Uniswap V3 NonfungiblePositionManager: who gets the position, and who is paid what it releases.
   '88316456': { what: 'Uniswap V3 position mint', index: 9, role: 'receiver of the position' },               // mint((address,address,uint24,int24,int24,uint256,uint256,uint256,uint256,address,uint256))
-  fc6f7865: { what: 'Uniswap V3 position collect', index: 1, role: 'recipient of the collected tokens', self: true },   // collect((uint256,address,uint128,uint128))
+  fc6f7865: { what: 'Uniswap V3 position collect', index: 1, role: 'recipient of the collected tokens', zeroSelf: true },   // collect((uint256,address,uint128,uint128))
+  '7ac2ff7b': { what: 'Uniswap V3 position permit', index: 0, role: 'spender approved over the position' },   // permit(address,uint256,uint256,uint8,bytes32,bytes32)
+  // Shapes added in 1.14.21 (reported privately 2026-12-02): a debt-mode flash
+  // loan, a Balancer relayer grant, a Compound III collateral purchase, and the
+  // signed forms of the two manager grants above.
+  'ab9c4b5d': { what: 'Aave flashLoan', index: 0, role: 'receiver of the borrowed assets', second: { index: 4, role: 'account the debt is opened for' } },   // flashLoan(address,address[],uint256[],uint256[],address,bytes,uint16)
+  'fa6e671d': { what: 'Balancer setRelayerApproval', index: 1, role: 'relayer granted the use of the wallet\'s Vault funds', grantIndex: 2 },   // setRelayerApproval(address,address,bool)
+  'e4e6e779': { what: 'Compound III buyCollateral', index: 3, role: 'recipient of the collateral bought' },    // buyCollateral(address,uint256,uint256,address)
+  '8069218f': { what: 'Morpho setAuthorizationWithSig', index: 1, role: 'account authorized to manage the positions', grantIndex: 2 },   // setAuthorizationWithSig((address,address,bool,uint256,uint256),(uint8,bytes32,bytes32))
+  'bb24d994': { what: 'Compound III allowBySig', index: 1, role: 'manager granted the position', grantIndex: 2 },   // allowBySig(address,address,bool,uint256,uint256,uint8,bytes32,bytes32)
   // Balancer V2 Vault: the recipient is a head word in each.
   b95cac28: { what: 'Balancer joinPool', index: 2, role: 'receiver of the pool tokens' },                     // joinPool(bytes32,address,address,(address[],uint256[],bytes,bool))
   '8bdb3913': { what: 'Balancer exitPool', index: 2, role: 'receiver of the withdrawn assets' },              // exitPool(bytes32,address,address,(address[],uint256[],bytes,bool))
@@ -466,7 +480,7 @@ function accountsNamedBy(call: string, to: string): Array<{ account: string; wha
     const address = wordAt(index).slice(24).toLowerCase();
     const n = BigInt('0x' + address);
     if (layout.self && n === 1n) continue; // the caller: the wallet itself
-    if (layout.self && (n === 0n || n === 2n)) out.push({ account: to.toLowerCase(), what: layout.what, role: `${role} (the word means the called contract itself, which holds the proceeds for whoever sweeps them)` });
+    if ((layout.self && (n === 0n || n === 2n)) || (layout.zeroSelf && n === 0n)) out.push({ account: to.toLowerCase(), what: layout.what, role: `${role} (the word means the called contract itself, which holds the proceeds for whoever sweeps them)` });
     else out.push({ account: '0x' + address, what: layout.what, role });
   }
   return out;
@@ -1827,7 +1841,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.20',
+    version: '1.14.21',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2997,6 +3011,19 @@ tool(
       await (signingInFlight.get(cacheKey) || signingInFlight.get(resourceLock));
     }
     const cachedAuth = fresh_authorization ? undefined : signedPayments.get(cacheKey);
+    if (alreadySigned && !(cachedAuth && cachedAuth.until > Date.now())) {
+      // The policy verdict, the cap and the human confirmation above were
+      // skipped because this call was going to re-send a live authorization.
+      // That was decided before the wait; if the authorization expired while
+      // the call waited, signing a new one here would sign it unchecked
+      // (reported privately 2026-12-02). Refuse and let the next call be judged
+      // as the first payment it now is.
+      return jsonResponse({
+        status: 402, payment_required: true, payment_made: false,
+        error: 'The authorization this call was going to re-send expired while the call waited for another pay_x402 call on the same resource. Nothing was signed. Call pay_x402 again: a new authorization is checked against the policy and the caps like any first payment.',
+        requested_amount: amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
+      });
+    }
     if (!(cachedAuth && cachedAuth.until > Date.now()) && !fresh_authorization) {
       // One live authorization per resource. A paywall that answers every call with
       // a slightly different requirement (amount 999999, 999998, ...) used to harvest

@@ -263,12 +263,16 @@ export function namedTokenCallAllowed(p: Policy, chainId: number, to: string, wh
  * that is a token or a pool is not a recipient.
  */
 export function deniedCalldataWord(p: Policy, data: string): string | null {
-  const deny = new Set((p.recipients?.deny || []).filter(a => /^0x[0-9a-fA-F]{40}$/.test(a)).map(a => a.slice(2).toLowerCase().padStart(64, '0')));
+  const deny = new Set((p.recipients?.deny || []).filter(a => /^0x[0-9a-fA-F]{40}$/.test(a)).map(a => a.slice(2).toLowerCase()));
   if (!deny.size || !/^0x[0-9a-fA-F]{8}/.test(data)) return null;
   const args = data.slice(10).toLowerCase();
   for (let i = 0; i + 64 <= args.length; i += 64) {
     const w = args.slice(i, i + 64);
-    if (deny.has(w)) return '0x' + w.slice(24);
+    // The low 20 bytes are the address. Contracts built before Solidity 0.8,
+    // and any that mask the word, act on it whatever the other 12 bytes hold,
+    // and until 1.14.21 only a zero-padded word matched (reported privately
+    // 2026-12-02).
+    if (deny.has(w.slice(24))) return '0x' + w.slice(24);
   }
   return null;
 }

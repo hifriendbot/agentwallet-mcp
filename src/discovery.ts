@@ -48,7 +48,7 @@ export function summarize(it: BazaarItem): DiscoveredResource | null {
     const raw = String(a?.amount ?? a?.maxAmountRequired ?? '');
     let amount: string | null = null;
     if (chainId !== null && /^\d{1,40}$/.test(raw)) {
-      const d = asset ? lookupTrustedDecimals(chainId, asset) : (chainId >= 900 ? 9 : 18);
+      const d = asset ? lookupTrustedDecimals(chainId, asset) : (chainId >= 900 && chainId <= 902 ? 9 : 18);
       if (d !== null) amount = formatRaw(raw, d);
     }
     return { amount, asset: chainId !== null && asset ? assetLabel(chainId, asset) : (asset || 'native'), network, chain_id: chainId, scheme: String(a?.scheme ?? '').slice(0, 20) };

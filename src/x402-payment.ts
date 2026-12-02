@@ -253,6 +253,13 @@ export const TRUSTED_SPL_DECIMALS: Record<string, number> = {
  */
 export function parseDecimalPins(raw: string | undefined): Map<string, number> {
   const pins = new Map<string, number>();
+  // Two entries for one token that disagree stop the server: a pin exists to
+  // be the one figure nothing else can change (reported privately 2026-12-01).
+  const put = (key: string, d: number, entry: string) => {
+    const had = pins.get(key);
+    if (had !== undefined && had !== d) throw new Error(`AGENTWALLET_TOKEN_DECIMALS entry "${entry}" pins a token that an earlier entry pins at ${had} decimals; keep one.`);
+    pins.set(key, d);
+  };
   for (const entry of (raw || '').split(',').map((s) => s.trim()).filter(Boolean)) {
     const m = /^(?:(\d+):)?([0-9a-zA-Z]+)=(\d{1,2})$/.exec(entry);
     if (!m) throw new Error(`AGENTWALLET_TOKEN_DECIMALS entry "${entry}" is not chainId:0xtoken=decimals or mint=decimals.`);
@@ -261,9 +268,10 @@ export function parseDecimalPins(raw: string | undefined): Map<string, number> {
     if (d > 36) throw new Error(`AGENTWALLET_TOKEN_DECIMALS entry "${entry}": decimals must be 0..36.`);
     if (/^0x[0-9a-fA-F]{40}$/.test(token)) {
       if (!chain) throw new Error(`AGENTWALLET_TOKEN_DECIMALS entry "${entry}": an EVM token needs a chain id prefix (8453:0x...=6).`);
-      pins.set(`${Number(chain)}:${token.toLowerCase()}`, d);
+      put(`${Number(chain)}:${token.toLowerCase()}`, d, entry);
     } else if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(token)) {
-      pins.set(`spl:${token}`, d);
+      if (chain && ![900, 901, 902].includes(Number(chain))) throw new Error(`AGENTWALLET_TOKEN_DECIMALS entry "${entry}": an SPL mint takes a Solana chain id (900, 901 or 902) or no prefix.`);
+      put(chain ? `spl:${Number(chain)}:${token}` : `spl:${token}`, d, entry);
     } else {
       throw new Error(`AGENTWALLET_TOKEN_DECIMALS entry "${entry}": "${token}" is not an EVM address or an SPL mint.`);
     }
@@ -277,7 +285,7 @@ export function pinnedDecimals(chainId: number, token: string): number | null {
   if (!pinCache || pinCache.raw !== raw) pinCache = { raw, pins: parseDecimalPins(raw) };
   const evm = pinCache.pins.get(`${chainId}:${token.toLowerCase()}`);
   if (typeof evm === 'number') return evm;
-  const spl = pinCache.pins.get(`spl:${token}`);
+  const spl = pinCache.pins.get(`spl:${chainId}:${token}`) ?? pinCache.pins.get(`spl:${token}`);
   return typeof spl === 'number' ? spl : null;
 }
 
@@ -443,7 +451,7 @@ export interface ApprovalWant {
 /** The url stored with an approval request: origin and path only, never userinfo or a query (round 3). */
 export function approvalResourceUrl(url: string): string {
   const u = new URL(url);
-  return u.origin + u.pathname;
+  return canonicalOrigin(u) + u.pathname;
 }
 
 /**
@@ -463,7 +471,19 @@ export function approvalResourceUrl(url: string): string {
  */
 export function authorizationResource(url: string): string {
   const u = new URL(url);
-  return u.origin + u.pathname + u.search;
+  return canonicalOrigin(u) + u.pathname + u.search;
+}
+
+/**
+ * A URL's origin with the host as DNS compares it: without the root label's
+ * trailing dots. "example.com." is the same server as "example.com" and Node
+ * keeps the dot in `origin`, so the dotted spelling was a second resource to
+ * the one-live-authorization guard and a paywall could collect an
+ * authorization per spelling (reported privately 2026-12-02, 1.14.21).
+ */
+function canonicalOrigin(u: URL): string {
+  const host = u.hostname.startsWith('[') ? u.hostname : u.hostname.replace(/\.+$/, '');
+  return `${u.protocol}//${host}${u.port ? ':' + u.port : ''}`;
 }
 
 export function approvalRefusal(

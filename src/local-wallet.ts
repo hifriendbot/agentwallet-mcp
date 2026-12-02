@@ -21,6 +21,7 @@ import {
   createWalletClient,
   http,
   encodeFunctionData,
+  decodeAbiParameters,
   parseAbi,
   formatUnits,
   BaseError,
@@ -421,6 +422,15 @@ const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '
    privately 2026-11-08, 1.14.14). On a target that declines decimals() these
    two shapes are NFT calls and refused the same way. */
 const ERC721_SHARED_SELECTORS = new Set(['23b872dd', '095ea7b3']);
+/* The multicall shapes that run a list of calls on the called contract as the
+   wallet (OpenZeppelin Multicall and the Uniswap periphery variants). The last
+   parameter is the bytes[] of calls. */
+const CAP_MULTICALL_SHAPES: Record<string, ReadonlyArray<{ type: string }>> = {
+  ac9650d8: [{ type: 'bytes[]' }],
+  '5ae401dc': [{ type: 'uint256' }, { type: 'bytes[]' }],
+  '1f0464d1': [{ type: 'bytes32' }, { type: 'bytes[]' }],
+};
+const CAP_MULTICALL_MAX_CALLS = 64;
 
 /* Approvals that ADD to the standing allowance instead of setting it:
    increaseAllowance and the legacy StandardToken increaseApproval. The cap is
@@ -501,7 +511,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * call. Now both are priced, but only on the chain's own wrapped-native
  * contract; the same selectors on any other token stay refused.
  */
-async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n) {
+async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0) {
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -510,6 +520,32 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
 
   const hex = data.slice(2);
   const selector = hex.slice(0, 8).toLowerCase();
+  // A multicall runs each call it wraps on the called contract, as the wallet.
+  // Only the outer selector used to be read, so an NFT transfer or approval
+  // this guard refuses on its own passed inside a batch (reported privately
+  // 2026-12-02, 1.14.21). Each wrapped call goes through the guard first; the
+  // batch itself is then judged below like any other calldata, so nothing that
+  // was refused before passes now.
+  const batchShape = CAP_MULTICALL_SHAPES[selector];
+  if (batchShape) {
+    if (depth > 0) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
+    let calls: readonly string[];
+    try {
+      const decoded = decodeAbiParameters(batchShape, ('0x' + hex.slice(8)) as Hex) as readonly unknown[];
+      calls = decoded[decoded.length - 1] as readonly string[];
+    } catch {
+      throw new Error(`Blocked by local guard: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than let through unread.`);
+    }
+    if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
+    for (const c of calls) {
+      if (c.length < 10) continue;
+      try {
+        await assertWithinTokenCap(chainId, to, c as Hex, valueWei, depth + 1);
+      } catch (e) {
+        throw new Error(`${(e as Error).message} (This call is one of ${calls.length} wrapped in a multicall sent to ${to}.)`);
+      }
+    }
+  }
   const isPermit2 = to.toLowerCase() === PERMIT2 || to.toLowerCase() === permit2AddressFor(chainId);
   const layout = CAP_LAYOUTS[selector];
   const isWrappedNative = to.toLowerCase() === wrappedNativeAddress(chainId);
@@ -723,11 +759,21 @@ export async function localSend(
   // the one computed from the signed transaction, never the node's answer.
   const address = getLocalAddress();
   const nonce = await account.nonceManager!.consume({ address, chainId, client: pub });
-  const request = await wallet.prepareTransactionRequest({
-    ...base, gas, nonce, chainId,
-    ...(gasPrice !== undefined ? { type: 'legacy' as const, gasPrice } : { type: 'eip1559' as const, maxFeePerGas: maxFeePerGas!, maxPriorityFeePerGas: maxPriorityFeePerGas! }),
-  } as Parameters<typeof wallet.prepareTransactionRequest>[0]);
-  const signed = await wallet.signTransaction(request as Parameters<typeof wallet.signTransaction>[0]);
+  // Nothing has left the process until sendRawTransaction below. If preparing
+  // or signing throws, the nonce just taken was never used: hand it back, or
+  // every later send in this process goes out one nonce ahead and waits in the
+  // node's queue behind the gap (reported privately 2026-12-02, 1.14.21).
+  let signed: Hex;
+  try {
+    const request = await wallet.prepareTransactionRequest({
+      ...base, gas, nonce, chainId,
+      ...(gasPrice !== undefined ? { type: 'legacy' as const, gasPrice } : { type: 'eip1559' as const, maxFeePerGas: maxFeePerGas!, maxPriorityFeePerGas: maxPriorityFeePerGas! }),
+    } as Parameters<typeof wallet.prepareTransactionRequest>[0]);
+    signed = await wallet.signTransaction(request as Parameters<typeof wallet.signTransaction>[0]);
+  } catch (e) {
+    account.nonceManager!.reset({ address, chainId });
+    throw e;
+  }
   const localHash = keccak256(signed);
   let reported: string;
   try {
