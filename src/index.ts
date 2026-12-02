@@ -18,7 +18,8 @@ import { decodeAbiParameters } from 'viem';
 z.config({
   customError: (issue) => {
     const cut = (v: unknown) => { const t = String(v); return t.length > 80 ? t.slice(0, 80) + '…' : t; };
-    if (issue.code === 'unrecognized_keys') return `Unrecognized key(s) in object: ${issue.keys.map((k) => `'${cut(k)}'`).join(', ')}`;
+    // Each key was cut to 80 characters but any number of them was listed, so 5,000 unknown keys came back as a 400,000 character error, past the 2000 character limit on tool errors (reported privately 2026-12-02, 1.14.22).
+    if (issue.code === 'unrecognized_keys') return `Unrecognized key(s) in object: ${issue.keys.slice(0, 8).map((k) => `'${cut(k)}'`).join(', ')}${issue.keys.length > 8 ? `, and ${issue.keys.length - 8} more` : ''}`;
     if (issue.code === 'invalid_value') return `Invalid enum value. Expected ${issue.values.map((o) => `'${String(o)}'`).join(' | ')}, received '${cut(issue.input)}'`;
     return undefined;
   },
@@ -361,10 +362,13 @@ const PERMIT2_OTHER: Record<string, string> = {
    `second` is a second account the same call pays (a fee recipient).
    `head`: the argument is a struct with a dynamic member, encoded behind an
    offset word; the index holds only for the standard offset of 32, and any
-   other is refused. `self`: these contracts read 0 or 2 in the recipient
-   word as "the contract itself" and 1 as "the caller", so 1 is the wallet
-   and is not a payout, and 0 and 2 are checked as the called contract,
-   which then holds the funds for whoever sweeps them. `zeroSelf`: the
+   other is refused. `self`: SwapRouter02 reads 2 in the recipient word as
+   "the contract itself" and 1 as "the caller", so 1 is the wallet and is
+   not a payout, and 2 is checked as the called contract, which then holds
+   the funds for whoever sweeps them. 0 means nothing to it: until 1.14.22
+   the table read 0 as the contract here too, so a swap that named the zero
+   address passed wherever the router was an allowed recipient and paid its
+   proceeds to 0x...00 (reported privately 2026-12-02). `zeroSelf`: the
    original V3 SwapRouter, the routers that copy it and the position manager
    read only 0 that way. 1 and 2 are ordinary addresses to them, and until
    1.14.21 the table gave them the SwapRouter02 reading, so a recipient word
@@ -463,9 +467,30 @@ const MULTICALL_SHAPES: Record<string, ReadonlyArray<{ type: string }>> = {
   '1f0464d1': [{ type: 'bytes32' }, { type: 'bytes[]' }],   // multicall(bytes32,bytes[])
 };
 const MULTICALL_MAX_CALLS = 64;
+/* Balancer V2 Vault manageUserBalance((uint8 kind, address asset, uint256 amount,
+   address sender, address recipient)[]): each operation pays its own recipient
+   out of the wallet's internal balance or its allowance to the Vault, and the
+   recipients sit in an array, where no fixed word index reads them. The other
+   Vault calls that name an account are in the table above; this one is read
+   here, one account per operation (reported privately 2026-12-02, 1.14.22). */
+const USER_BALANCE_SELECTOR = '0e8e3e84';
+const USER_BALANCE_MAX_OPS = 32;
+const USER_BALANCE_PARAMS = [{ type: 'tuple[]', components: [{ type: 'uint8' }, { type: 'address' }, { type: 'uint256' }, { type: 'address' }, { type: 'address' }] }] as const;
+function userBalanceRecipients(call: string): Array<{ account: string; what: string; role: string }> {
+  const what = 'Balancer manageUserBalance';
+  let ops: ReadonlyArray<ReadonlyArray<unknown>>;
+  try {
+    ops = (decodeAbiParameters(USER_BALANCE_PARAMS, ('0x' + call.slice(10)) as `0x${string}`) as unknown as [ReadonlyArray<ReadonlyArray<unknown>>])[0];
+  } catch {
+    throw new Error(`policy: calldata for ${what} could not be decoded into its operations, so the recipients it names cannot be read; refused. Nothing was signed.`);
+  }
+  if (ops.length > USER_BALANCE_MAX_OPS) throw new Error(`policy: ${what} carries ${ops.length} operations, more than the ${USER_BALANCE_MAX_OPS} the policy will read; refused. Nothing was signed.`);
+  return ops.map((op) => ({ account: String(op[4]).toLowerCase(), what, role: 'recipient of a user-balance operation' }));
+}
 
 /** The accounts a call names, by ACCOUNT_WORDS; empty when the shape is not in the table, the call takes a grant away, or the word means the caller. `to` is the contract called. A short word refuses. */
 function accountsNamedBy(call: string, to: string): Array<{ account: string; what: string; role: string }> {
+  if (/^0x[0-9a-fA-F]{8}/.test(call) && call.slice(2, 10).toLowerCase() === USER_BALANCE_SELECTOR) return userBalanceRecipients(call);
   const layout = /^0x[0-9a-fA-F]{8}/.test(call) ? ACCOUNT_WORDS[call.slice(2, 10).toLowerCase()] : undefined;
   if (!layout) return [];
   const wordAt = (i: number): string => {
@@ -480,7 +505,7 @@ function accountsNamedBy(call: string, to: string): Array<{ account: string; wha
     const address = wordAt(index).slice(24).toLowerCase();
     const n = BigInt('0x' + address);
     if (layout.self && n === 1n) continue; // the caller: the wallet itself
-    if ((layout.self && (n === 0n || n === 2n)) || (layout.zeroSelf && n === 0n)) out.push({ account: to.toLowerCase(), what: layout.what, role: `${role} (the word means the called contract itself, which holds the proceeds for whoever sweeps them)` });
+    if ((layout.self && n === 2n) || (layout.zeroSelf && n === 0n)) out.push({ account: to.toLowerCase(), what: layout.what, role: `${role} (the word means the called contract itself, which holds the proceeds for whoever sweeps them)` });
     else out.push({ account: '0x' + address, what: layout.what, role });
   }
   return out;
@@ -1532,7 +1557,13 @@ function jsonResponse(data: unknown) {
 const ERROR_MAX_CHARS = 2000;
 /** Every tool error leaves bounded: the SDK applies no limit, and one path emitted a 4 MB error (round 6). */
 function boundedError(e: unknown): Error {
-  const m = e instanceof Error ? e.message : String(e);
+  let m = e instanceof Error ? e.message : String(e);
+  // The path and query of every configured RPC URL are scrubbed here as well.
+  // Only the local signing route redacted them, and get_token_info and
+  // simulate_transaction ask the node on other routes, so a node answering
+  // 401 put "URL: https://host/v3/<key>" in the tool error (reported
+  // privately 2026-12-02, 1.14.22).
+  for (const secret of rpcPathSecrets()) if (m.includes(secret)) m = m.split(secret).join('/…');
   return new Error(m.length > ERROR_MAX_CHARS ? m.slice(0, ERROR_MAX_CHARS) + ' … [error text truncated by agentwallet-mcp]' : m);
 }
 
@@ -1841,7 +1872,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.21',
+    version: '1.14.22',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()

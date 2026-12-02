@@ -60,7 +60,15 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   if (top > 0.5) { flags.push('top_holder_over_50pct'); score += 40; }
   else if (top > 0.2) { flags.push('top_holder_over_20pct'); score += 15; }
   if (r.is_in_dex === '0') { flags.push('no_dex_liquidity'); score += 20; }
-  if (flag(r.trust_list)) { notes.push('On GoPlus trust list (well-known token).'); score = Math.min(score, 5); }
+  // The trust list lowers the score of a well-known token whose owner powers
+  // would otherwise add up (a stablecoin that can pause and blacklist). It
+  // used to lower every score, so a record flagged as a honeypot or an
+  // imitation and trust-listed as well read "low" (reported privately
+  // 2026-12-02, 1.14.22).
+  if (flag(r.trust_list)) {
+    notes.push('On GoPlus trust list (well-known token).');
+    if (!flags.includes('honeypot') && !flags.includes('fake_token')) score = Math.min(score, 5);
+  }
   score = Math.min(100, score);
   const level: RiskLevel = score >= 60 ? 'high' : score >= 25 ? 'medium' : 'low';
   const out: TokenRisk = { level, score, flags, notes, source: 'goplus' };

@@ -439,6 +439,19 @@ const CAP_MULTICALL_MAX_CALLS = 64;
    repeated cap-sized calls stacked an allowance of any size (reported
    privately 2026-11-27, 1.14.16). */
 const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
+/* An increase that passed the check is not on chain until its transaction is
+   mined, so a second increase sent before then read the same allowance and
+   passed as well: five cap-sized calls fired together left five times the cap
+   (reported privately 2026-12-02, 1.14.22). The total a send leaves behind is
+   held here for a few minutes, and the next check starts from the larger of
+   that and what the node says. A send that fails before anything is broadcast
+   gives its hold back. This is one process's memory: two servers that share a
+   wallet do not see each other's holds. */
+const ALLOWANCE_HOLD_MS = 5 * 60 * 1000;
+const allowanceHolds = new Map<string, { total: bigint; until: number; owner: object }>();
+function releaseAllowanceHolds(owner: object): void {
+  for (const [key, held] of allowanceHolds) if (held.owner === owner) allowanceHolds.delete(key);
+}
 
 /**
  * Calls the token cap knows how to price: which calldata word holds the
@@ -511,7 +524,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * call. Now both are priced, but only on the chain's own wrapped-native
  * contract; the same selectors on any other token stay refused.
  */
-async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0) {
+async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: object) {
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -540,7 +553,7 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     for (const c of calls) {
       if (c.length < 10) continue;
       try {
-        await assertWithinTokenCap(chainId, to, c as Hex, valueWei, depth + 1);
+        await assertWithinTokenCap(chainId, to, c as Hex, valueWei, depth + 1, hold);
       } catch (e) {
         throw new Error(`${(e as Error).message} (This call is one of ${calls.length} wrapped in a multicall sent to ${to}.)`);
       }
@@ -662,14 +675,26 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         `(${String((err as Error).message).split('\n')[0]}), so the resulting total cannot be checked against AGENTWALLET_MAX_TX_TOKEN.`
       );
     }
-    const total = current + amount;
+    // Read after the await and written before the next one, so two sends
+    // checked at the same moment cannot both start from the same figure.
+    const holdKey = `${chainId}:${token.toLowerCase()}:${spender.toLowerCase()}`;
+    const held = allowanceHolds.get(holdKey);
+    const pending = held && held.until > Date.now() ? held.total : 0n;
+    const total = (pending > current ? pending : current) + amount;
     if (total > capRaw) {
       throw new Error(
         `Blocked by local guard: ${layout.what} of ${amount} base units would leave a standing allowance of ${total} base units ` +
-        `for ${spender}, above AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals). ` +
+        `for ${spender}, above AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals)` +
+        (pending > current ? `, counting an increase this server sent in the last few minutes that the node does not show yet` : '') + `. ` +
         `Use approve with an absolute amount; the cap itself is the operator's to change.`
       );
     }
+    if (hold) allowanceHolds.set(holdKey, { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner: hold });
+  } else if (hold && selector === '095ea7b3' && wordAt(0).length === 64) {
+    // approve sets the allowance outright, and the wallet's transactions are
+    // mined in the order they were sent, so the amount of an approve on its
+    // way is what an increase sent right behind it adds to.
+    allowanceHolds.set(`${chainId}:${token.toLowerCase()}:0x${wordAt(0).slice(24).toLowerCase()}`, { total: amount, until: Date.now() + ALLOWANCE_HOLD_MS, owner: hold });
   }
 }
 
@@ -701,6 +726,27 @@ export async function localSend(
   data?: Hex,
   fees?: FeeOverrides
 ): Promise<LocalSendResult> {
+  // What an allowance increase in this send holds against the cap (see
+  // allowanceHolds) is given back when the send fails with nothing broadcast.
+  const hold = {};
+  const stage = { broadcast: false };
+  try {
+    return await localSendGuarded(chainId, to, valueWei, data, fees, hold, stage);
+  } catch (e) {
+    if (!stage.broadcast) releaseAllowanceHolds(hold);
+    throw e;
+  }
+}
+
+async function localSendGuarded(
+  chainId: number,
+  to: Address,
+  valueWei: bigint,
+  data: Hex | undefined,
+  fees: FeeOverrides | undefined,
+  hold: object,
+  stage: { broadcast: boolean }
+): Promise<LocalSendResult> {
   assertWithinNativeCap(valueWei);
   // The node is asked which chain it serves before the cap prices anything
   // on its answers (1.14.20). A failure here is not thrown yet: the cap has
@@ -710,14 +756,14 @@ export async function localSend(
   if (!chainKnown) { try { await assertRpcServesChain(chainId); chainKnown = true; } catch { /* asked again below */ } }
   if (data && data !== '0x') {
     if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) throw new Error(`Local mode refuses calldata that is not even-length 0x hex (got ${data.length} chars).`);
-    await assertWithinTokenCap(chainId, to, data, valueWei);
+    await assertWithinTokenCap(chainId, to, data, valueWei, 0, hold);
   }
   await assertRpcServesChain(chainId);
   // The node failed the first ask and passed this one, so the pass above
   // priced the call on answers it gave before it was known to serve this
   // chain. The call is priced again on what it says now; nothing is signed
   // on a figure from another chain (1.14.20).
-  if (!chainKnown && data && data !== '0x') await assertWithinTokenCap(chainId, to, data, valueWei);
+  if (!chainKnown && data && data !== '0x') { releaseAllowanceHolds(hold); await assertWithinTokenCap(chainId, to, data, valueWei, 0, hold); }
   const { pub, wallet } = clients(chainId);
   const account = getLocalAccount();
   const base = { account, to, value: valueWei, ...(data ? { data } : {}) };
@@ -776,6 +822,7 @@ export async function localSend(
   }
   const localHash = keccak256(signed);
   let reported: string;
+  stage.broadcast = true;
   try {
     reported = await pub.sendRawTransaction({ serializedTransaction: signed });
   } catch (e) {
@@ -828,7 +875,8 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
   const worst = gas * perGas;
   const feeCap = feeCapWei();
   guards.fee_cap = worst > feeCap ? `would refuse: ${formatUnits(worst, 18)} > ${formatUnits(feeCap, 18)}` : 'ok';
-  const balance = await pub.getBalance({ address: account.address });
+  let balance: bigint;
+  try { balance = await pub.getBalance({ address: account.address }); } catch (e) { return refuse('balance', e); }
   return {
     ok: worst <= feeCap, chain_id: chainId, from: account.address, to, value: valueWei.toString(), signed: false, broadcast: false,
     gas: gas.toString(), max_fee_per_gas: perGas.toString(), worst_case_fee: formatUnits(worst, 18), fee_cap: formatUnits(feeCap, 18),
