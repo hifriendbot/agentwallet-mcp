@@ -16,7 +16,10 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 
-const Dec = z.string().regex(/^\d+(\.\d+)?$/, 'a decimal number as a string, like "5" or "0.25"');
+// At most 18 places: units() refuses more, and a figure the schema accepted
+// and the arithmetic refused loaded cleanly and then failed every spend
+// (1.14.20). Like any other mistake in the file, it now stops the server.
+const Dec = z.string().regex(/^\d+(\.\d{1,18})?$/, 'a decimal number as a string, like "5" or "0.25", with at most 18 decimal places');
 const Window = z.object({ daily: Dec.optional(), monthly: Dec.optional(), total: Dec.optional() }).strict();
 const HostPattern = z.string().min(1).max(253).regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i, 'a hostname, or *.example.com for its subdomains');
 const Address = z.string().regex(/^(0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/, 'an EVM address or a Solana address');
@@ -197,6 +200,11 @@ export function targetAllowed(p: Policy, to: string, chainId?: number): { ok: tr
   return { ok: true };
 }
 
+/** Is this address in contracts.deny for the chain? For a send with no calldata, which is still a call when the address is a contract. */
+export function contractDenied(p: Policy, to: string, chainId: number): boolean {
+  return !!p.contracts?.deny?.some(e => contractRefMatches(e, chainId, to));
+}
+
 /** "8453:0xabc" matches that contract on that chain; a bare address matches it on every chain. */
 function contractRefMatches(entry: string, chainId: number, to: string): boolean {
   const i = entry.indexOf(':');
@@ -242,6 +250,27 @@ export function namedTokenCallAllowed(p: Policy, chainId: number, to: string, wh
     reason: `policy: ${what} names its token in the calldata, so the policy can price the call only at a contract the operator has vouched for, and ${to} on chain ${chainId} is not in contracts.allow; ` +
       `refused rather than priced on the calldata's own word. The operator can add "${chainId}:${to}" to contracts.allow, or set unknown_calls to "allow".`,
   };
+}
+
+/**
+ * The first address in recipients.deny that appears as a whole 32-byte
+ * argument word of the calldata, or null. A call the policy cannot price is
+ * passed at a listed contract without its arguments being understood, so a
+ * receiver the operator had denied went out inside it (reported privately
+ * 2026-12-01, 1.14.20). Only aligned words are compared: an address packed
+ * inside a bytes argument (a swap path, a nested call) is not seen, and
+ * recipients.allow is not applied this way at all, because an argument word
+ * that is a token or a pool is not a recipient.
+ */
+export function deniedCalldataWord(p: Policy, data: string): string | null {
+  const deny = new Set((p.recipients?.deny || []).filter(a => /^0x[0-9a-fA-F]{40}$/.test(a)).map(a => a.slice(2).toLowerCase().padStart(64, '0')));
+  if (!deny.size || !/^0x[0-9a-fA-F]{8}/.test(data)) return null;
+  const args = data.slice(10).toLowerCase();
+  for (let i = 0; i + 64 <= args.length; i += 64) {
+    const w = args.slice(i, i + 64);
+    if (deny.has(w)) return '0x' + w.slice(24);
+  }
+  return null;
 }
 
 /**

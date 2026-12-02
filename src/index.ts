@@ -13,6 +13,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { decodeAbiParameters } from 'viem';
 // Validation errors used to echo an unknown key or enum value unbounded, a reflector for a second-stage injection (round 6).
 z.config({
   customError: (issue) => {
@@ -86,7 +87,7 @@ import {
 } from './local-solana.js';
 import { localSimulate } from './local-wallet.js';
 import {
-  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, unknownCallAllowed, namedTokenCallAllowed, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, hostOf,
+  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, hostOf,
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
 } from './policy.js';
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
@@ -139,6 +140,10 @@ function limitsFor(host: string | null): Limits {
     unpriced: unpricedRule(p),
   };
 }
+/** The hourly auto-pay ceiling as a ledger limit, so it is counted under the ledger's lock with the write (1.14.20). */
+function hourlyLimitFor(method: SpendMethod): Limits['perHour'] {
+  return method === 'autopay' ? { method: 'autopay', max: AUTOPAY_PER_HOUR, name: 'AGENTWALLET_MAX_AUTOPAY_PER_HOUR' } : undefined;
+}
 
 /** Check every policy rule that does not need the ledger, then reserve the spend in it. Throws a refusal; returns the ledger seq. */
 function reserveSpend(input: ReserveInput): number {
@@ -154,6 +159,7 @@ function reserveSpend(input: ReserveInput): number {
   if (!to.ok) throw new Error(to.reason + ' Nothing was signed.');
   const limits = limitsFor(input.host);
   limits.native = p.native_budget?.[String(input.chainId)];
+  limits.perHour = hourlyLimitFor(input.method);
   return LEDGER.reserve(input, limits);
 }
 
@@ -163,6 +169,7 @@ function spendVerdict(input: ReserveInput): { ok: true } | { ok: false; reason: 
   for (const r of [chainAllowed(p, input.chainId), input.method === 'rent' ? { ok: true as const } : assetAllowed(p, input.chainId, input.asset), recipientAllowed(p, input.to)]) if (!r.ok) return r;
   const limits = limitsFor(input.host);
   limits.native = p.native_budget?.[String(input.chainId)];
+  limits.perHour = hourlyLimitFor(input.method);
   return LEDGER.check(input, limits);
 }
 
@@ -225,8 +232,15 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * from the layout, not from a comparison of the token word with the target:
  * a call that named its own target as the token was otherwise let past that
  * listing (reported privately 2026-11-30, 1.14.18).
+ *
+ * `credits` lists the accounts an unpriced protocol call names as the ones
+ * it credits or pays (ACCOUNT_WORDS below), each checked as a recipient
+ * under a policy; a multicall contributes one per call it wraps. `scan`
+ * holds the calldata of every unpriced call, and of each call a multicall
+ * wraps, so the argument words can be compared with recipients.deny (both
+ * 1.14.20, reported privately 2026-12-01).
  */
-type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string };
+type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; scan?: string[] };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
 const WRAPPED_NATIVE_SELECTORS = new Set(['d0e30db0', '2e1a7d4d']);
 
@@ -322,6 +336,164 @@ const PERMIT2_OTHER: Record<string, string> = {
   '30f28b7a': 'permitTransferFrom', edd9444b: 'permitTransferFrom (batch)', '137c29fe': 'permitWitnessTransferFrom', fe8ec1a7: 'permitWitnessTransferFrom (batch)',
   '3ff9dcb1': 'invalidateNonces', '65d9723c': 'invalidateUnorderedNonces',
 };
+/* Protocol calls the policy does not price but whose calldata names the
+   account they credit or pay. Each is still an unpriced call: it needs its
+   contract in contracts.allow (or unknown_calls "allow") and reserves
+   nothing. What it draws on was counted already where an approval stands
+   behind it (a deposit, a supply, a repayment pull only what the wallet
+   approved, and approvals are spends), so the amount is not counted twice;
+   but the account word decides who ends up holding the position, and until
+   1.14.20 it was never read. With a pool or a vault listed, a deposit
+   credited to any address went out under a recipients.allow that named the
+   wallet alone, and to an address in recipients.deny, while the redemptions
+   beside it in SPEND_LAYOUTS were checked (reported privately 2026-12-01).
+   The word is now checked as a recipient. Morpho Blue is here because its
+   borrow and withdraw calls pay a receiver with no approval behind them, and
+   setAuthorization hands every position to a manager (`grantIndex`: the bool
+   that says grant or revoke; a revocation is not checked). The struct
+   MarketParams is five static words, so it is inlined before the arguments.
+   This table is not a list of every protocol: for a shape that is not here,
+   listing the contract vouches for the whole call.
+   The swap and liquidity calls of the Uniswap V2 and V3 routers, the V3
+   position manager and the Balancer V2 vault are here as well: a router is
+   the contract an operator is most likely to list, and the recipient of a
+   swap decides where its proceeds go (reported privately 2026-12-01).
+   `second` is a second account the same call pays (a fee recipient).
+   `head`: the argument is a struct with a dynamic member, encoded behind an
+   offset word; the index holds only for the standard offset of 32, and any
+   other is refused. `self`: these contracts read 0 or 2 in the recipient
+   word as "the contract itself" and 1 as "the caller", so 1 is the wallet
+   and is not a payout, and 0 and 2 are checked as the called contract,
+   which then holds the funds for whoever sweeps them. */
+type AccountWord = { what: string; index: number; role: string; grantIndex?: number; second?: { index: number; role: string }; head?: true; self?: true };
+const ACCOUNT_WORDS: Record<string, AccountWord> = {
+  '6e553f65': { what: 'ERC-4626 deposit', index: 1, role: 'receiver of the shares' },                         // deposit(uint256,address)
+  '94bf804d': { what: 'ERC-4626 mint', index: 1, role: 'receiver of the shares' },                            // mint(uint256,address)
+  '617ba037': { what: 'Aave supply', index: 2, role: 'account credited with the deposit' },                   // supply(address,uint256,address,uint16)
+  e8eda9df: { what: 'Aave deposit', index: 2, role: 'account credited with the deposit' },                    // deposit(address,uint256,address,uint16)
+  '02c205f0': { what: 'Aave supplyWithPermit', index: 2, role: 'account credited with the deposit' },         // supplyWithPermit(address,uint256,address,uint16,uint256,uint8,bytes32,bytes32)
+  '573ade81': { what: 'Aave repay', index: 3, role: 'account whose debt is repaid' },                         // repay(address,uint256,uint256,address)
+  ee3e210b: { what: 'Aave repayWithPermit', index: 3, role: 'account whose debt is repaid' },                 // repayWithPermit(address,uint256,uint256,address,uint256,uint8,bytes32,bytes32)
+  a99aad89: { what: 'Morpho supply', index: 7, role: 'account credited with the deposit' },                   // supply(MarketParams,uint256,uint256,address,bytes)
+  '238d6579': { what: 'Morpho supplyCollateral', index: 6, role: 'account credited with the collateral' },    // supplyCollateral(MarketParams,uint256,address,bytes)
+  '20b76e81': { what: 'Morpho repay', index: 7, role: 'account whose debt is repaid' },                       // repay(MarketParams,uint256,uint256,address,bytes)
+  '50d8cd4b': { what: 'Morpho borrow', index: 8, role: 'receiver of the borrowed asset' },                    // borrow(MarketParams,uint256,uint256,address,address)
+  '5c2bea49': { what: 'Morpho withdraw', index: 8, role: 'receiver of the withdrawn asset' },                 // withdraw(MarketParams,uint256,uint256,address,address)
+  '8720316d': { what: 'Morpho withdrawCollateral', index: 7, role: 'receiver of the collateral' },            // withdrawCollateral(MarketParams,uint256,address,address)
+  eecea000: { what: 'Morpho setAuthorization', index: 0, role: 'account authorized to manage the positions of the wallet', grantIndex: 1 }, // setAuthorization(address,bool)
+  // Compound III (Comet): the same three kinds of call, a receiver paid with
+  // no approval behind it, an account credited, and a manager grant.
+  c3b35a7e: { what: 'Compound withdrawTo', index: 0, role: 'receiver of the withdrawn asset' },               // withdrawTo(address,address,uint256)
+  '26441318': { what: 'Compound withdrawFrom', index: 1, role: 'receiver of the withdrawn asset' },           // withdrawFrom(address,address,address,uint256)
+  '4232cd63': { what: 'Compound supplyTo', index: 0, role: 'account credited with the deposit' },             // supplyTo(address,address,uint256)
+  '90323177': { what: 'Compound supplyFrom', index: 1, role: 'account credited with the deposit' },           // supplyFrom(address,address,address,uint256)
+  '439e2e45': { what: 'Compound transferAsset', index: 0, role: 'receiver of the transferred position' },     // transferAsset(address,address,uint256)
+  c1ee2c18: { what: 'Compound transferAssetFrom', index: 1, role: 'receiver of the transferred position' },   // transferAssetFrom(address,address,address,uint256)
+  '110496e5': { what: 'Compound allow', index: 0, role: 'account authorized to manage the positions of the wallet', grantIndex: 1 }, // allow(address,bool)
+  // Uniswap V3 SwapRouter: the params struct is the one argument.
+  '414bf389': { what: 'Uniswap V3 exactInputSingle', index: 3, role: 'recipient of the swap', self: true },   // exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
+  db3e2198: { what: 'Uniswap V3 exactOutputSingle', index: 3, role: 'recipient of the swap', self: true },    // exactOutputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))
+  c04b8d59: { what: 'Uniswap V3 exactInput', index: 2, role: 'recipient of the swap', head: true, self: true },   // exactInput((bytes,address,uint256,uint256,uint256))
+  f28c0498: { what: 'Uniswap V3 exactOutput', index: 2, role: 'recipient of the swap', head: true, self: true },  // exactOutput((bytes,address,uint256,uint256,uint256))
+  // SwapRouter02: the same calls without the deadline, and its two V2 swaps.
+  '04e45aaf': { what: 'Uniswap V3 exactInputSingle', index: 3, role: 'recipient of the swap', self: true },   // exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))
+  '5023b4df': { what: 'Uniswap V3 exactOutputSingle', index: 3, role: 'recipient of the swap', self: true },  // exactOutputSingle((address,address,uint24,address,uint256,uint256,uint160))
+  b858183f: { what: 'Uniswap V3 exactInput', index: 2, role: 'recipient of the swap', head: true, self: true },   // exactInput((bytes,address,uint256,uint256))
+  '09b81346': { what: 'Uniswap V3 exactOutput', index: 2, role: 'recipient of the swap', head: true, self: true }, // exactOutput((bytes,address,uint256,uint256))
+  '472b43f3': { what: 'Uniswap swapExactTokensForTokens', index: 3, role: 'recipient of the swap', self: true },  // swapExactTokensForTokens(uint256,uint256,address[],address)
+  '42712a67': { what: 'Uniswap swapTokensForExactTokens', index: 3, role: 'recipient of the swap', self: true },  // swapTokensForExactTokens(uint256,uint256,address[],address)
+  // The periphery payments a router or position manager multicall ends with.
+  '49404b7c': { what: 'Uniswap unwrapWETH9', index: 1, role: 'recipient of the unwrapped coin' },             // unwrapWETH9(uint256,address)
+  df2ab5bb: { what: 'Uniswap sweepToken', index: 2, role: 'recipient of the swept token' },                   // sweepToken(address,uint256,address)
+  '9b2c0a37': { what: 'Uniswap unwrapWETH9WithFee', index: 1, role: 'recipient of the unwrapped coin', second: { index: 3, role: 'recipient of the fee' } },   // unwrapWETH9WithFee(uint256,address,uint256,address)
+  e0e189a0: { what: 'Uniswap sweepTokenWithFee', index: 2, role: 'recipient of the swept token', second: { index: 4, role: 'recipient of the fee' } },          // sweepTokenWithFee(address,uint256,address,uint256,address)
+  // Uniswap V2 Router02 and the routers that copy it: `to` is a head word.
+  '38ed1739': { what: 'V2 router swapExactTokensForTokens', index: 3, role: 'recipient of the swap' },        // swapExactTokensForTokens(uint256,uint256,address[],address,uint256)
+  '8803dbee': { what: 'V2 router swapTokensForExactTokens', index: 3, role: 'recipient of the swap' },        // swapTokensForExactTokens(uint256,uint256,address[],address,uint256)
+  '7ff36ab5': { what: 'V2 router swapExactETHForTokens', index: 2, role: 'recipient of the swap' },           // swapExactETHForTokens(uint256,address[],address,uint256)
+  '4a25d94a': { what: 'V2 router swapTokensForExactETH', index: 3, role: 'recipient of the swap' },           // swapTokensForExactETH(uint256,uint256,address[],address,uint256)
+  '18cbafe5': { what: 'V2 router swapExactTokensForETH', index: 3, role: 'recipient of the swap' },           // swapExactTokensForETH(uint256,uint256,address[],address,uint256)
+  fb3bdb41: { what: 'V2 router swapETHForExactTokens', index: 2, role: 'recipient of the swap' },             // swapETHForExactTokens(uint256,address[],address,uint256)
+  '5c11d795': { what: 'V2 router swapExactTokensForTokens (fee on transfer)', index: 3, role: 'recipient of the swap' },  // swapExactTokensForTokensSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)
+  b6f9de95: { what: 'V2 router swapExactETHForTokens (fee on transfer)', index: 2, role: 'recipient of the swap' },       // swapExactETHForTokensSupportingFeeOnTransferTokens(uint256,address[],address,uint256)
+  '791ac947': { what: 'V2 router swapExactTokensForETH (fee on transfer)', index: 3, role: 'recipient of the swap' },     // swapExactTokensForETHSupportingFeeOnTransferTokens(uint256,uint256,address[],address,uint256)
+  e8e33700: { what: 'V2 router addLiquidity', index: 6, role: 'receiver of the pool tokens' },                // addLiquidity(address,address,uint256,uint256,uint256,uint256,address,uint256)
+  f305d719: { what: 'V2 router addLiquidityETH', index: 4, role: 'receiver of the pool tokens' },             // addLiquidityETH(address,uint256,uint256,uint256,address,uint256)
+  baa2abde: { what: 'V2 router removeLiquidity', index: 5, role: 'receiver of the withdrawn assets' },        // removeLiquidity(address,address,uint256,uint256,uint256,address,uint256)
+  '02751cec': { what: 'V2 router removeLiquidityETH', index: 4, role: 'receiver of the withdrawn assets' },   // removeLiquidityETH(address,uint256,uint256,uint256,address,uint256)
+  '2195995c': { what: 'V2 router removeLiquidityWithPermit', index: 5, role: 'receiver of the withdrawn assets' },       // removeLiquidityWithPermit(address,address,uint256,uint256,uint256,address,uint256,bool,uint8,bytes32,bytes32)
+  ded9382a: { what: 'V2 router removeLiquidityETHWithPermit', index: 4, role: 'receiver of the withdrawn assets' },      // removeLiquidityETHWithPermit(address,uint256,uint256,uint256,address,uint256,bool,uint8,bytes32,bytes32)
+  af2979eb: { what: 'V2 router removeLiquidityETH (fee on transfer)', index: 4, role: 'receiver of the withdrawn assets' },            // removeLiquidityETHSupportingFeeOnTransferTokens(address,uint256,uint256,uint256,address,uint256)
+  '5b0d5984': { what: 'V2 router removeLiquidityETHWithPermit (fee on transfer)', index: 4, role: 'receiver of the withdrawn assets' }, // removeLiquidityETHWithPermitSupportingFeeOnTransferTokens(address,uint256,uint256,uint256,address,uint256,bool,uint8,bytes32,bytes32)
+  // Uniswap V3 NonfungiblePositionManager: who gets the position, and who is paid what it releases.
+  '88316456': { what: 'Uniswap V3 position mint', index: 9, role: 'receiver of the position' },               // mint((address,address,uint24,int24,int24,uint256,uint256,uint256,uint256,address,uint256))
+  fc6f7865: { what: 'Uniswap V3 position collect', index: 1, role: 'recipient of the collected tokens', self: true },   // collect((uint256,address,uint128,uint128))
+  // Balancer V2 Vault: the recipient is a head word in each.
+  b95cac28: { what: 'Balancer joinPool', index: 2, role: 'receiver of the pool tokens' },                     // joinPool(bytes32,address,address,(address[],uint256[],bytes,bool))
+  '8bdb3913': { what: 'Balancer exitPool', index: 2, role: 'receiver of the withdrawn assets' },              // exitPool(bytes32,address,address,(address[],uint256[],bytes,bool))
+  '52bbbe29': { what: 'Balancer swap', index: 3, role: 'recipient of the swap' },                             // swap((bytes32,uint8,address,address,uint256,bytes),(address,bool,address,bool),uint256,uint256)
+  '945bcec9': { what: 'Balancer batchSwap', index: 5, role: 'recipient of the swap' },                        // batchSwap(uint8,(bytes32,uint256,uint256,uint256,bytes)[],address[],(address,bool,address,bool),int256[],uint256)
+};
+/* The multicall shapes that run a list of calls on the called contract itself,
+   as the caller (OpenZeppelin Multicall, the Uniswap periphery variants). The
+   policy reads the outer selector, so a call wrapped in one was never
+   classified: a redeem or a transfer inside a listed vault's multicall went
+   out as one unpriced call, with its receiver unread (reported privately
+   2026-12-01, 1.14.20). Under a policy the list is decoded: a wrapped call the
+   policy prices is refused (it is counted only when sent on its own), and the
+   account words and deny scan apply to each wrapped call. The last parameter
+   is the bytes[] of calls. */
+const MULTICALL_SHAPES: Record<string, ReadonlyArray<{ type: string }>> = {
+  ac9650d8: [{ type: 'bytes[]' }],                          // multicall(bytes[])
+  '5ae401dc': [{ type: 'uint256' }, { type: 'bytes[]' }],   // multicall(uint256,bytes[])
+  '1f0464d1': [{ type: 'bytes32' }, { type: 'bytes[]' }],   // multicall(bytes32,bytes[])
+};
+const MULTICALL_MAX_CALLS = 64;
+
+/** The accounts a call names, by ACCOUNT_WORDS; empty when the shape is not in the table, the call takes a grant away, or the word means the caller. `to` is the contract called. A short word refuses. */
+function accountsNamedBy(call: string, to: string): Array<{ account: string; what: string; role: string }> {
+  const layout = /^0x[0-9a-fA-F]{8}/.test(call) ? ACCOUNT_WORDS[call.slice(2, 10).toLowerCase()] : undefined;
+  if (!layout) return [];
+  const wordAt = (i: number): string => {
+    const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
+    if (w.length !== 64) throw new Error(`policy: calldata for ${layout.what} is truncated (word ${i} has ${w.length / 2} bytes, expected 32); refused rather than passed with the account it names unread. Nothing was signed.`);
+    return w;
+  };
+  if (layout.grantIndex !== undefined && BigInt('0x' + wordAt(layout.grantIndex)) === 0n) return [];
+  if (layout.head && BigInt('0x' + wordAt(0)) !== 32n) throw new Error(`policy: calldata for ${layout.what} does not use the standard encoding (its first word is not the offset 32), so the recipient it names cannot be read; refused. Nothing was signed.`);
+  const out: Array<{ account: string; what: string; role: string }> = [];
+  for (const { index, role } of [{ index: layout.index, role: layout.role }, ...(layout.second ? [layout.second] : [])]) {
+    const address = wordAt(index).slice(24).toLowerCase();
+    const n = BigInt('0x' + address);
+    if (layout.self && n === 1n) continue; // the caller: the wallet itself
+    if (layout.self && (n === 0n || n === 2n)) out.push({ account: to.toLowerCase(), what: layout.what, role: `${role} (the word means the called contract itself, which holds the proceeds for whoever sweeps them)` });
+    else out.push({ account: '0x' + address, what: layout.what, role });
+  }
+  return out;
+}
+
+/** The calls a multicall wraps, or null when the calldata is not one. Refuses what cannot be decoded and what the policy would have priced on its own. */
+function multicallCalls(data: string, to: string): string[] | null {
+  const shape = /^0x[0-9a-fA-F]{8}/.test(data) ? MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()] : undefined;
+  if (!shape) return null;
+  let calls: readonly string[];
+  try {
+    const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
+    calls = decoded[decoded.length - 1] as readonly string[];
+  } catch {
+    throw new Error(`policy: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than passed unread. Nothing was signed.`);
+  }
+  if (calls.length > MULTICALL_MAX_CALLS) throw new Error(`policy: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${MULTICALL_MAX_CALLS} the policy will read; refused. Nothing was signed.`);
+  for (const c of calls) {
+    const s = c.slice(2, 10).toLowerCase();
+    const priced = SPEND_LAYOUTS[s]?.what ?? (MULTICALL_SHAPES[s] ? 'another multicall' : WRAPPED_NATIVE_SELECTORS.has(s) && c.length >= 10 ? 'a wrapped-native deposit or withdrawal' : null);
+    if (c.length >= 10 && priced) throw new Error(
+      `policy: the multicall sent to ${to} wraps ${priced} (selector 0x${s}), which the policy counts and checks only when it is sent on its own; ` +
+      `refused rather than passed uncounted inside a batch. Send that call as its own transaction. Nothing was signed.`
+    );
+  }
+  return [...calls];
+}
 const UNBOUNDED_APPROVAL = 1n << 128n;
 const UINT256_MAX = (1n << 256n) - 1n;
 
@@ -433,7 +605,20 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
     // wrap_eth and unwrap_eth build them.
     const selector = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(0, 10).toLowerCase() : data.slice(0, 10);
     const isWrapped = to.toLowerCase() === wrappedNativeAddress(chainId) && WRAPPED_NATIVE_SELECTORS.has(selector.slice(2));
-    return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }) };
+    // The accounts the call credits or pays, and the calldata to compare with
+    // recipients.deny: the call itself, or each call a multicall wraps
+    // (1.14.20). Read only under a policy, where they are checked; without
+    // one nothing changes.
+    const credits: NonNullable<DescribedSend['credits']> = [];
+    const scan: string[] = [];
+    if (POLICY.path && !isSolanaChain(chainId) && !isWrapped) {
+      const wrapped = multicallCalls(data, to);
+      scan.push(data, ...(wrapped ?? []));
+      for (const call of wrapped ?? [data]) {
+        credits.push(...accountsNamedBy(call, to));
+      }
+    }
+    return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(scan.length ? { scan } : {}) };
   }
   return { kind: 'native', to, asset: '', raw: value, decimals: nativeDecimals(chainId) };
 }
@@ -457,6 +642,12 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     const t = targetAllowed(POL(), d.kind === 'approval' ? d.asset : d.to, chainId);
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
   }
+  // A send with no calldata runs the receive or fallback code of a contract
+  // it is sent to (a wrapped-native token mints on it), and the transfer
+  // tool builds exactly that. contracts.deny says "never call this", and
+  // until 1.14.20 this path never asked it (reported privately 2026-12-01).
+  // recipients.deny is asked where the spend is reserved, as before.
+  if (d.kind === 'native' && contractDenied(POL(), d.to, chainId)) throw new Error(`policy denies contract ${d.to} on chain ${chainId} (contracts.deny); a send with no calldata still runs the code of a contract it is sent to. Nothing was signed.`);
   if ((d.kind === 'token' || d.kind === 'spl') && d.asset) {
     const t = targetAllowed(POL(), d.asset, chainId); // the token, vault or SPL mint being moved; contracts.deny binds it (a mint since 1.14.17)
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
@@ -480,6 +671,20 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
   if (d.unknown && POLICY.path) {
     const u = unknownCallAllowed(POL(), chainId, d.to, d.unknown);
     if (!u.ok) throw new Error(u.reason + ' Nothing was signed.');
+  }
+  if (POLICY.path) {
+    // The account a listed protocol call credits or pays is a destination
+    // for the wallet's funds, so the recipient lists bind it (1.14.20).
+    for (const c of d.credits || []) {
+      const r = recipientAllowed(POL(), c.account);
+      if (!r.ok) throw new Error(`policy: ${c.what} at ${d.to} on chain ${chainId} names ${c.account} as the ${c.role}: ${r.reason} Nothing was signed.`);
+    }
+    // An address the operator denied, as an argument word of a call the
+    // policy cannot read, is refused on sight (1.14.20).
+    for (const data of d.scan || []) {
+      const denied = deniedCalldataWord(POL(), data);
+      if (denied) throw new Error(`policy: the call to ${d.to} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${denied} as an argument, and the policy denies that address (recipients.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
+    }
   }
 }
 
@@ -948,14 +1153,29 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   if (res.status >= 300 && res.status < 400) {
     throw new Error(`The AgentWallet API host answered ${path} with a redirect (HTTP ${res.status}); refusing to follow it.`);
   }
-  const text = await readBounded(res, API_MAX_RESPONSE_CHARS, 'The AgentWallet API host');
+  // The host has answered a send or a sign with something other than its own
+  // refusal (a 4xx): it took the request, and the custodian may have
+  // broadcast. Whatever goes wrong with the body from here on (too large,
+  // cut off, a timeout mid-body, not JSON, nested too deep) says nothing
+  // about that, so the spend stays counted. Until 1.14.20 only a body that
+  // was read and parsed was classified: a 2xx whose body failed, and a 5xx
+  // that was not JSON (a proxy's error page), voided the reservation and gave
+  // the whole budget back (reported privately 2026-12-01).
+  const tookSpend = method === 'POST' && /^\/wallets\/[^/]+\/(send|sign)(\?|$)/.test(path) && (res.status < 400 || res.status >= 500);
+  const bodyFailed = (e: unknown): Error => {
+    const err = e instanceof Error ? e : new Error(String(e));
+    if (!tookSpend) return err;
+    return markMaybeLive(new Error(`${err.message} The AgentWallet API host had already answered ${path} with HTTP ${res.status}, so the request reached it and a transaction may be live; the spend stays counted. Check the wallet's history before retrying.`));
+  };
+  let text: string;
+  try { text = await readBounded(res, API_MAX_RESPONSE_CHARS, 'The AgentWallet API host'); } catch (e) { throw bodyFailed(e); }
   let data: unknown;
   try { data = JSON.parse(text); } catch {
     // A 2xx the host did not phrase as JSON may still have been a completed send; counted, not voided (1.14.3).
     const err = new Error(`The AgentWallet API host returned a non-JSON response (HTTP ${res.status}).`);
-    throw res.ok && method === 'POST' ? markMaybeLive(err) : err;
+    throw res.ok && method === 'POST' ? markMaybeLive(err) : bodyFailed(err);
   }
-  data = boundHostData(data, 0); // strings, arrays and depth bounded; the host writes none of the agent's instructions
+  try { data = boundHostData(data, 0); } catch (e) { throw bodyFailed(e); } // strings, arrays and depth bounded; the host writes none of the agent's instructions
 
   // A 402 from the API host is paid automatically only for a HOSTED wallet the
   // operator named with AGENTWALLET_WALLET_ID. In local mode the host is not a
@@ -1123,7 +1343,11 @@ async function resolveTrustedDecimals(chainId: number, token: string): Promise<n
     );
   }
 
-  decimalsCache.set(key, onChain);
+  // Hosted mode keeps the custodian's answer. Local mode keeps no copy here:
+  // the probe has its own cache, which holds an answer only from a node
+  // known to serve the chain, and a second copy would outlive that rule
+  // (1.14.20).
+  if (!anyLocalMode()) decimalsCache.set(key, onChain);
   return onChain;
 }
 
@@ -1436,6 +1660,14 @@ function validateGuardEnv(): void {
   if (t && (!/^\d+$/.test(t) || Number(t) < 60 || Number(t) > 31_536_000)) {
     throw new Error(`AGENTWALLET_X402_MAX_TIMEOUT must be a whole number of seconds between 60 and 31536000, got "${t}".`);
   }
+  // The default chain was read with parseInt and never checked, and parseInt
+  // stops at the first character it cannot use: "0x2105" was chain 0 and
+  // "8453abc" was 8453, and the server started without a word (reported
+  // privately 2026-12-01, 1.14.20). Blank still means the default.
+  const defaultChain = (process.env.AGENTWALLET_CHAIN_ID || '').trim();
+  if (defaultChain && !/^[1-9]\d{0,15}$/.test(defaultChain)) {
+    throw new Error(`AGENTWALLET_CHAIN_ID must be a chain id in decimal digits (8453 for Base), got "${defaultChain.slice(0, 40)}".`);
+  }
   const perHour = process.env.AGENTWALLET_MAX_AUTOPAY_PER_HOUR;
   if (perHour !== undefined && !/^\d+$/.test(perHour.trim())) {
     throw new Error(`AGENTWALLET_MAX_AUTOPAY_PER_HOUR must be a whole number (0 disables internal auto-pay), got "${perHour}".`);
@@ -1595,7 +1827,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.19',
+    version: '1.14.20',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2597,7 +2829,14 @@ tool(
     // The chain is not part of the tag: a paywall rotating the chain per answer used
     // to harvest one cap-sized nonce per chain for a single purchase (round 8).
     const resourceTag = [walletKey, authorizationResource(url), METHOD, bodyDigest].join('|');
-    const cacheKey = [walletKey, chainId, tokenAddress.toLowerCase(), option.payTo.toLowerCase(), rawAmount, option.scheme, resourceTag].join('|');
+    // For "upto" the facilitator is part of what is signed (the Permit2
+    // witness names it), so it is part of the key: an endpoint that changed
+    // its facilitator was sent the authorization signed for the old one, as
+    // if nothing had changed (reported privately 2026-12-01, 1.14.20). It is
+    // now a different requirement for the same resource, refused below while
+    // the first authorization is live.
+    const facilitatorKey = isUpto ? (facilitatorAddressOf(option) || '').toLowerCase() : '';
+    const cacheKey = [walletKey, chainId, tokenAddress.toLowerCase(), option.payTo.toLowerCase(), rawAmount, option.scheme, facilitatorKey, resourceTag].join('|');
     for (const [k, v] of signedPayments) if (v.until <= Date.now()) signedPayments.delete(k);
     const alreadySigned = !fresh_authorization && (signedPayments.get(cacheKey)?.until ?? 0) > Date.now();
 
@@ -2768,7 +3007,7 @@ tool(
         const [, live] = other;
         return jsonResponse({
           status: 402, payment_required: true, payment_made: false,
-          error: `This resource already holds a live authorization signed ${Math.round((Date.now() - live.signedAt) / 1000)} s ago for ${live.amount} on chain ${live.chainId} (the endpoint's requirement changed between answers: amount, recipient, asset, scheme or chain). It is re-sent by calling pay_x402 again with the same arguments once the endpoint asks for the same requirement. Nothing more is signed for this resource until that authorization expires.`,
+          error: `This resource already holds a live authorization signed ${Math.round((Date.now() - live.signedAt) / 1000)} s ago for ${live.amount} on chain ${live.chainId} (the endpoint's requirement changed between answers: amount, recipient, asset, scheme, chain or facilitator). It is re-sent by calling pay_x402 again with the same arguments once the endpoint asks for the same requirement. Nothing more is signed for this resource until that authorization expires.`,
           live_authorization: { amount: live.amount, chain_id: live.chainId, valid_until: new Date(live.until).toISOString(), payer: live.payer },
           requested_amount: amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
         });
@@ -2876,7 +3115,19 @@ tool(
       }
     } catch (e) {
       // Reserved but never signed: the budget gets it back. (A broadcast path reserves inside api() and voids itself.)
-      if (ledgerSeq !== null && !signedOk && !authorizationReused && !approvalMaybeLive) LEDGER.void(ledgerSeq, (e as Error).message);
+      // Not when the Permit2 approval for this payment was already sent: the
+      // allowance stands on chain whatever happened to the signature after
+      // it, an approval is a spend, and the payment's line is the only line
+      // the pair has. It used to be voided, so the ledger said nothing had
+      // gone out and the error never named the approval (reported privately
+      // 2026-12-01, 1.14.20). The line stays counted, as it does when the
+      // approval may be live.
+      if (ledgerSeq !== null && !signedOk && !authorizationReused && !approvalMaybeLive) {
+        if (permit2ApprovalTx !== null) {
+          LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment was broadcast (tx ${permit2ApprovalTx || 'hash not reported'}); the payment was not signed after it: ${(e as Error).message}`);
+          if (e instanceof Error) e.message += ` The Permit2 approval made for this payment was already broadcast (tx ${permit2ApprovalTx || 'hash not reported'}) and stands on chain for ${amount} ${tokenLabel}; its ledger line stays counted against the budget. approve_permit2 with amount 0 revokes it.`;
+        } else LEDGER.void(ledgerSeq, (e as Error).message);
+      }
       throw e;
     } finally {
       releaseSigning();
@@ -3528,6 +3779,7 @@ tool(
       kind: d.kind, to: d.to, asset: d.asset || 'native', asset_label: assetLabel(chain_id, d.asset),
       amount: d.unbounded ? 'unlimited' : formatUnits(d.raw, d.decimals),
       ...(d.kind === 'approval' ? { note: 'an approval: `to` is the spender being allowed to pull `amount` of `asset`' } : {}),
+      ...(d.credits ? { credits: d.credits.map((c) => ({ account: c.account, call: c.what, note: `the ${c.role}; under a policy it is checked against the recipient lists` })) } : {}),
       ...(d.carried ? { carried_native: { amount: formatUnits(d.carried.raw, nativeDecimals(chain_id)), to: d.carried.to, note: 'native value sent along with the calldata: a second spend, against native_budget, to the called contract' } } : {}),
     };
     if (isLocalMode()) {

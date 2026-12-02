@@ -17,6 +17,13 @@ import { readFileSync } from 'node:fs';
 
 export const KEYFILE_MARKER = 'agentwallet-keyfile';
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
+/* What a file may ask of the reader. encryptKeyfile has written N=2^17, r=8,
+   p=1 since the format began, so nothing it wrote is below that floor; a
+   file that names less was not written by this tool, and opening it would
+   accept a passphrase guess at a fraction of the published cost. The ceiling
+   bounds the time a file can make the server spend before the first key use:
+   maxmem already bounded the memory, and nothing bounded p (1.14.20). */
+const SCRYPT_MAX = { r: 16, p: 16 };
 
 export interface EncryptedKeyfile {
   [KEYFILE_MARKER]: 1;
@@ -57,6 +64,8 @@ export function decryptKeyfile(text: string, passphrase: string): string {
   try { j = JSON.parse(text); } catch { throw new Error('The encrypted keyfile is not valid JSON.'); }
   if (j[KEYFILE_MARKER] !== 1 || j.kdf !== 'scrypt' || j.cipher !== 'aes-256-gcm') throw new Error('The encrypted keyfile has an unknown format version, kdf or cipher.');
   for (const [k, v] of Object.entries({ N: j.N, r: j.r, p: j.p })) if (!Number.isInteger(v) || v <= 0 || v > 1 << 22) throw new Error(`The encrypted keyfile has an invalid scrypt parameter ${k}.`);
+  if (j.N < SCRYPT.N || j.r < SCRYPT.r) throw new Error(`The encrypted keyfile names weaker scrypt parameters (N=${j.N}, r=${j.r}) than this tool has ever written (N=${SCRYPT.N}, r=${SCRYPT.r}); refused. Seal the key again with "npx agentwallet-mcp encrypt-keyfile".`);
+  if (j.r > SCRYPT_MAX.r || j.p > SCRYPT_MAX.p) throw new Error(`The encrypted keyfile names scrypt parameters (r=${j.r}, p=${j.p}) above what this tool will run (r up to ${SCRYPT_MAX.r}, p up to ${SCRYPT_MAX.p}); refused.`);
   const salt = Buffer.from(String(j.salt), 'base64');
   const iv = Buffer.from(String(j.iv), 'base64');
   const tag = Buffer.from(String(j.tag), 'base64');

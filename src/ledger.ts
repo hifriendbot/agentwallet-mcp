@@ -91,6 +91,9 @@ function parseChain(text: string): Chain {
   for (let i = 0; i < lines.length; i++) {
     let e: Entry;
     try { e = JSON.parse(lines[i]); } catch { out.integrity = `line ${i + 1} is not JSON`; break; }
+    // JSON that is not an object (null, a number, an array) used to reach the
+    // destructuring below and stop the server with a TypeError (1.14.20).
+    if (!e || typeof e !== 'object' || Array.isArray(e)) { out.integrity = `line ${i + 1} is not a ledger entry`; break; }
     const { hash, ...body } = e as Entry & Record<string, unknown>;
     if (e.prev !== prev || hashOf(prev, body) !== hash) { out.integrity = `chain broken at line ${i + 1} (seq ${e.seq})`; break; }
     if (e.seq !== out.seq + 1) { out.integrity = `sequence gap at line ${i + 1}`; break; }
@@ -114,6 +117,8 @@ export interface Limits {
   /** Every per_host entry that matches the spend's host (policy.perHostRules); each is checked against the sum over the hosts its own pattern matches. */
   hosts?: Array<{ pattern: string; daily?: string; monthly?: string; per_payment?: string }>;
   unpriced: 'refuse' | 'allow';
+  /** A ceiling on how many live spends of one method may be written in an hour, counted under the lock with the write (the hourly auto-pay limit). */
+  perHour?: { method: SpendMethod; max: number; name: string };
 }
 
 export interface LedgerOptions {
@@ -147,10 +152,11 @@ export class Ledger {
    * The file must still begin with what this process has seen, line for
    * line; otherwise it was rewritten underneath us and nothing is adopted.
    */
-  private sync(): void {
+  private sync(locked = false): void {
     if (!this.path) return;
     if (!existsSync(this.path)) { this.integrity = `the file was removed while this process was running (it held seq ${this.seq})`; return; }
-    const c = parseChain(readFileSync(this.path, 'utf8'));
+    const text = readFileSync(this.path, 'utf8');
+    const c = parseChain(text);
     const n = this.entries.length;
     if (c.entries.length < n || (n > 0 && c.entries[n - 1].hash !== this.last)) {
       this.integrity = c.integrity && c.entries.length < n ? c.integrity : `the file was rewritten underneath this process (it held seq ${this.seq} ending ${this.last.slice(0, 12)}, the file now ends at seq ${c.seq})`;
@@ -160,6 +166,16 @@ export class Ledger {
     this.seq = c.seq;
     this.last = c.last;
     this.integrity = c.integrity;
+    // A last line with no newline is one another process is still writing,
+    // and a reader skips it. Under the lock nobody is writing: the line was
+    // left by a process that stopped mid-write (or an editor dropped the
+    // final newline). Appending after it would join the new entry to it, and
+    // the joined line is not JSON, so the spend just reserved would vanish
+    // from every later read. Refuse instead, before anything is signed
+    // (1.14.20).
+    if (locked && !this.integrity && text.trim() !== '' && !text.endsWith('\n')) {
+      this.integrity = 'the last line is incomplete (a process stopped while writing it, or the final newline was removed); remove that line or end the file with a newline';
+    }
   }
 
   /**
@@ -312,6 +328,19 @@ export class Ledger {
   private evaluate(input: ReserveInput, limits: Limits, nowMs: number): { ok: true } | { ok: false; reason: string } {
     if (this.integrity) return { ok: false, reason: `The ledger at ${this.path} is not intact (${this.integrity}); every spend is refused until the operator has looked at it.` };
     const amount18 = rawToUnits(input.raw, input.decimals);
+    // The hourly count of one method (the internal auto-pay). reserve() runs
+    // this under the lock, after a fresh read, in the same step that writes
+    // the line, so two processes sharing the file cannot both take the last
+    // payment of the hour. The caller's own check reads the count without
+    // the lock and the line was written later, at reservation: two processes
+    // answering a 402 at the same moment both read a count under the limit
+    // and both paid (reported privately 2026-12-01, 1.14.20).
+    if (limits.perHour && input.method === limits.perHour.method) {
+      const made = this.liveSpends().filter(e => e.method === input.method && Date.parse(e.ts) >= nowMs - 3_600_000).length;
+      if (made >= limits.perHour.max) {
+        return { ok: false, reason: `${made} automatic payments were already made in the last hour (${limits.perHour.name}=${limits.perHour.max}), counted from the ledger every process sharing it writes to; refusing another. Nothing was signed.` };
+      }
+    }
     // The per_host entries that bind this spend as a payment to its host. The
     // rent line of an SPL payment carries the host for the record but is paid
     // to the recipient's token account, not to the host, so no host ceiling
@@ -378,7 +407,7 @@ export class Ledger {
   reserve(input: ReserveInput, limits: Limits): number {
     const unlock = this.lock();
     try {
-      this.sync();
+      this.sync(true);
       const c = this.evaluate(input, limits, Date.now());
       if (!c.ok) throw new Error(c.reason);
       const amount = human(rawToUnits(input.raw, input.decimals));
@@ -393,7 +422,7 @@ export class Ledger {
   /** A follow-up line, written under the lock after a fresh read so it chains onto whatever any process wrote last. */
   private follow(body: Omit<FollowEntry, 'hash' | 'prev' | 'seq' | 'ts'>): void {
     const unlock = this.lock();
-    try { this.sync(); this.append(body as unknown as Omit<Entry, 'hash' | 'prev' | 'seq' | 'ts'> & Record<string, unknown>); } finally { unlock(); }
+    try { this.sync(true); this.append(body as unknown as Omit<Entry, 'hash' | 'prev' | 'seq' | 'ts'> & Record<string, unknown>); } finally { unlock(); }
   }
 
   /** The spend never happened (signing or broadcast failed before anything left this process). */

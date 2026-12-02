@@ -318,6 +318,11 @@ export function classifyBroadcastFailure(e: unknown): 'refused' | 'never-sent' |
 
 export async function localSolBalance(chainId = 900) {
   const conn = connection(chainId);
+  // The reads check the cluster as the writes do. Without it a balance read
+  // on an RPC that served another cluster came back labelled with the chain
+  // id that was asked for (reported privately 2026-12-01, 1.14.20); the EVM
+  // reads have checked eth_chainId since the 2026-10-04 audit.
+  await assertCluster(conn, chainId);
   const owner = getSolanaKeypair().publicKey;
   const lamports = await conn.getBalance(owner);
   return {
@@ -402,6 +407,7 @@ function associatedTokenAddress(owner: PublicKey, mint: PublicKey, tokenProgram:
 
 export async function localSplBalance(mintStr: string, chainId = 900) {
   const conn = connection(chainId);
+  await assertCluster(conn, chainId); // as localSolBalance (1.14.20)
   const owner = getSolanaKeypair().publicKey;
   const mint = new PublicKey(mintStr);
   const tokenProgram = await tokenProgramFor(conn, mint);

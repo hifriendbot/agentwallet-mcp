@@ -1683,7 +1683,7 @@ const ucApi = createServer((req, res) => {
 await new Promise((r) => ucApi.listen(0, '127.0.0.1', r));
 const ucBase = { AGENTWALLET_API_URL: `http://127.0.0.1:${ucApi.address().port}`, AGENTWALLET_USER: 'u', AGENTWALLET_PASS: 'p', AGENTWALLET_TOKEN_RISK: '0' };
 const ucPolicy = (name, policy) => { const f = join(dir, `uc-${name}.json`); writeFileSync(f, JSON.stringify(policy)); return { ...ucBase, AGENTWALLET_POLICY: f, AGENTWALLET_LEDGER: join(dir, `uc-${name}-ledger.jsonl`) }; };
-const routerCall = (to = ROUTER, value = '0') => ({ name: 'send_transaction', arguments: { wallet_id: 1, chain_id: 8453, to, value, data: '0x38ed1739' + word(1) } }); // a swap selector the table does not know
+const routerCall = (to = ROUTER, value = '0') => ({ name: 'send_transaction', arguments: { wallet_id: 1, chain_id: 8453, to, value, data: '0x3593564c' + word(1) } }); // a swap selector the table does not know
 const ucDefault = ucPolicy('default', { version: 1, budget: { daily: '1' }, native_budget: { 8453: { daily: '0.01' } } });
 const ucListed = ucPolicy('listed', { version: 1, budget: { daily: '1' }, native_budget: { 8453: { daily: '0.01' } }, contracts: { allow: ['8453:' + ROUTER] } });
 const ucBare = ucPolicy('bare', { version: 1, budget: { daily: '1' }, contracts: { allow: [ROUTER] } });
@@ -1711,11 +1711,11 @@ const sendsBeforeNoPolicy = ucSends.length;
 const uNoPolicy = await callTools([routerCall()], ucBase, { waitMs: 8000 });
 ucApi.close();
 const uSim = await callTools([
-  { name: 'simulate_transaction', arguments: { wallet_id: 1, to: ROUTER, value: '0', data: '0x38ed1739' + word(1), chain_id: 8453 } },
+  { name: 'simulate_transaction', arguments: { wallet_id: 1, to: ROUTER, value: '0', data: '0x3593564c' + word(1), chain_id: 8453 } },
 ], { ...baseEnv, AGENTWALLET_POLICY: join(dir, 'uc-default.json'), AGENTWALLET_LEDGER: join(dir, 'uc-sim-ledger.jsonl') }, { waitMs: 8000 });
 
 check('an unpriced selector to a contract the policy does not list is refused under a policy, with or without value, before the custodian is asked', () => {
-  assert.match(rawText(first(uRefused)), /selector 0x38ed1739 to 0xefef.* is not a shape the policy can price.*contracts\.allow/);
+  assert.match(rawText(first(uRefused)), /selector 0x3593564c to 0xefef.* is not a shape the policy can price.*contracts\.allow/);
   assert.match(rawText(first(uRefusedValue)), /not a shape the policy can price/);
   assert.equal(sendsBeforeListed, 0, JSON.stringify(ucSends));
 });

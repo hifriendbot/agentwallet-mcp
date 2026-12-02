@@ -153,6 +153,7 @@ export function isPrivateAddress(ipRaw: string): boolean {
   if ((g[0] & 0xff00) === 0xff00) return true;                      // ff00::/8 multicast
   if (g[0] === 0x64 && g[1] === 0xff9b) return true;                // 64:ff9b::/96 NAT64
   if (g[0] === 0x2002) return true;                                 // 2002::/16 6to4
+  if (g[0] === 0x2001 && g[1] === 0) return true;                   // 2001::/32 Teredo: the client's IPv4 sits, inverted, in the last 32 bits (reported privately 2026-12-01, 1.14.20)
   if (g[0] === 0x2001 && g[1] === 0xdb8) return true;               // 2001:db8::/32 documentation
   return false;
 }

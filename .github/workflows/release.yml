@@ -42,8 +42,8 @@ jobs:
       - name: Use the npm the lock file was written with (11.5+ also supports trusted publishing)
         run: npm install -g npm@11.6.2
       - run: npm ci --ignore-scripts
-      - name: Audit production dependencies (SECURITY.md promises this before every release; a high or critical finding fails it)
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit production dependencies (SECURITY.md promises this before every release; a high or critical finding fails it, outside the dated exceptions listed in .github/audit-gate.mjs)
+        run: node .github/audit-gate.mjs
       - run: npm run build
       - run: npm test
       - name: Audit the tree a consumer installs (npm applies this package's overrides only in its own checkout, so the audit above never saw it; a high or critical finding fails it)
@@ -53,7 +53,7 @@ jobs:
           npm init -y >/dev/null
           npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/$tgz"
           npm audit --omit=dev || true
-          npm audit --omit=dev --audit-level=high
+          node "$GITHUB_WORKSPACE/.github/audit-gate.mjs"
       - name: Check the release tag matches package.json
         if: github.event_name == 'release'
         run: |

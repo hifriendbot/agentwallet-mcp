@@ -184,6 +184,11 @@ export async function assertRpcServesChain(chainId: number): Promise<void> {
   verifiedRpcChains.set(url, actual);
 }
 
+/** Has this chain's RPC URL already been seen to serve this chain? Nothing is asked of the node. */
+function rpcChainVerified(chainId: number): boolean {
+  try { return verifiedRpcChains.get(resolveRpcUrl(chainId)) === chainId; } catch { return false; }
+}
+
 function clients(chainId: number) {
   const url = resolveRpcUrl(chainId);
   const transport = http(url);
@@ -357,7 +362,15 @@ export async function probeTokenDecimals(chainId: number, token: Address): Promi
   // for mainnet WETH, round 4): such tokens must be pinned with
   // AGENTWALLET_TOKEN_DECIMALS.
   if (Number.isInteger(d) && d >= 0 && d <= 18) {
-    decimalsCache.set(key, d);
+    // Kept only when this URL has been seen to serve this chain. The cache
+    // is keyed by chain and token, and localSend asks for decimals before it
+    // checks the chain: a node that answered for another chain had its
+    // answer cached, the send was refused on the chain check, and once the
+    // node served the right chain the wrong figure was still used, so a cap
+    // of 1 was read at 18 decimals for a 6-decimal token (reported
+    // privately 2026-12-01, 1.14.20). The Solana path has never filled its
+    // cache from a node on another cluster.
+    if (rpcChainVerified(chainId)) decimalsCache.set(key, d);
     return d;
   }
   return 'unusable';
@@ -653,11 +666,22 @@ export async function localSend(
   fees?: FeeOverrides
 ): Promise<LocalSendResult> {
   assertWithinNativeCap(valueWei);
+  // The node is asked which chain it serves before the cap prices anything
+  // on its answers (1.14.20). A failure here is not thrown yet: the cap has
+  // its say first, as it always has, and the chain is asked again below,
+  // where a node that still does not serve this chain refuses the send.
+  let chainKnown = rpcChainVerified(chainId);
+  if (!chainKnown) { try { await assertRpcServesChain(chainId); chainKnown = true; } catch { /* asked again below */ } }
   if (data && data !== '0x') {
     if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) throw new Error(`Local mode refuses calldata that is not even-length 0x hex (got ${data.length} chars).`);
     await assertWithinTokenCap(chainId, to, data, valueWei);
   }
   await assertRpcServesChain(chainId);
+  // The node failed the first ask and passed this one, so the pass above
+  // priced the call on answers it gave before it was known to serve this
+  // chain. The call is priced again on what it says now; nothing is signed
+  // on a figure from another chain (1.14.20).
+  if (!chainKnown && data && data !== '0x') await assertWithinTokenCap(chainId, to, data, valueWei);
   const { pub, wallet } = clients(chainId);
   const account = getLocalAccount();
   const base = { account, to, value: valueWei, ...(data ? { data } : {}) };
