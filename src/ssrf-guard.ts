@@ -409,6 +409,9 @@ async function readBounded(stream: unknown, limit: number): Promise<ArrayBuffer>
   return out.buffer;
 }
 
+/** A caller's own check on a redirect target, run by safeFetch before the target is resolved or contacted; it refuses by throwing. */
+export type RedirectCheck = (target: string, from: string) => void | Promise<void>;
+
 /**
  * fetch() that validates the target, and every redirect hop, against
  * resolvePublicUrl, and connects only to the addresses that validation
@@ -421,8 +424,15 @@ async function readBounded(stream: unknown, limit: number): Promise<ArrayBuffer>
  *
  * The body is buffered so the pinned connection can be torn down before the
  * response is handed back.
+ *
+ * 1.14.23: `onRedirect`, when given, is called with every redirect target
+ * (as an absolute URL) and the URL that sent it there, before the target is
+ * resolved or contacted. If it throws, the redirect is not followed and the
+ * error is the caller's to catch: a caller with rules about which hosts it
+ * may contact applies them to every hop this way, not only to the URL it
+ * was given. Without it every hop is judged by resolvePublicUrl alone.
  */
-export async function safeFetch(url: string, options: RequestInit = {}, maxHops = 3): Promise<Response> {
+export async function safeFetch(url: string, options: RequestInit = {}, maxHops = 3, onRedirect?: RedirectCheck): Promise<Response> {
   let current = url;
   // A caller that forgets a signal still gets a deadline; a silent server must not hold the process.
   let opts: RequestInit = options.signal ? options : { ...options, signal: AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS) };
@@ -462,6 +472,7 @@ export async function safeFetch(url: string, options: RequestInit = {}, maxHops 
     if (!isRedirect) return out;
 
     const next = new URL(out.headers.get('location') as string, current).toString();
+    if (onRedirect) await onRedirect(next, current);
     // A redirected request must not replay the body or method blindly, and it
     // must not replay the caller's credentials to a different origin at all.
     const method = (opts.method || 'GET').toUpperCase();

@@ -446,12 +446,48 @@ const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
    held here for a few minutes, and the next check starts from the larger of
    that and what the node says. A send that fails before anything is broadcast
    gives its hold back. This is one process's memory: two servers that share a
-   wallet do not see each other's holds. */
+   wallet do not see each other's holds.
+
+   Each spender had one slot, which the latest send overwrote and a failed
+   send then deleted whole: after a cap-sized increase had gone out, an
+   approve of 0 refused on its fee erased the hold and the next cap-sized
+   increase passed, as often as it was repeated. An approve that was only
+   sent, and could still fail on chain, lowered the hold the same way, and
+   the other calls that set an allowance outright (ERC-1363 approveAndCall,
+   EIP-2612 permit) wrote no hold at all. Since 1.14.23 every send keeps its
+   own entry, the check starts from the
+   largest live one, a failed send takes back only its own, and nothing sent
+   lowers what an earlier send holds. An allowance really lowered on chain is
+   therefore still counted at the older figure until that hold lapses: the
+   guard refuses for a few minutes rather than trust a transaction it cannot
+   see mined. */
 const ALLOWANCE_HOLD_MS = 5 * 60 * 1000;
-const allowanceHolds = new Map<string, { total: bigint; until: number; owner: object }>();
+const allowanceHolds = new Map<string, Array<{ total: bigint; until: number; owner: object }>>();
 function releaseAllowanceHolds(owner: object): void {
-  for (const [key, held] of allowanceHolds) if (held.owner === owner) allowanceHolds.delete(key);
+  for (const [key, held] of allowanceHolds) {
+    const kept = held.filter((h) => h.owner !== owner);
+    if (kept.length === held.length) continue;
+    if (kept.length) allowanceHolds.set(key, kept); else allowanceHolds.delete(key);
+  }
 }
+/** The largest total a live hold keeps for this token and spender, 0 when none; entries past their time are dropped. */
+function heldAllowance(key: string): bigint {
+  const now = Date.now();
+  const live = (allowanceHolds.get(key) ?? []).filter((h) => h.until > now);
+  if (live.length) allowanceHolds.set(key, live); else allowanceHolds.delete(key);
+  return live.reduce((most, h) => (h.total > most ? h.total : most), 0n);
+}
+function holdAllowance(key: string, total: bigint, owner: object): void {
+  heldAllowance(key); // drops what has lapsed, so a key that is only ever written cannot grow without bound
+  allowanceHolds.set(key, [...(allowanceHolds.get(key) ?? []), { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner }]);
+}
+/* The approvals in CAP_LAYOUTS, as opposed to the movers and withdrawals. */
+const CAP_APPROVAL_SELECTORS = new Set(['095ea7b3', '39509351', 'd73dd623', 'cae9ca51', '3177029f', 'd505accf', '87517c45']);
+/* Calls that set the wallet's allowance to a spender outright, with the word
+   that names the spender: approve and both ERC-1363 approveAndCall shapes at
+   word 0, EIP-2612 permit at word 1 (its word 0 is the owner, and only a
+   permit for this wallet's own allowance is held). */
+const ABSOLUTE_APPROVAL_SPENDER_WORD: Record<string, number> = { '095ea7b3': 0, cae9ca51: 0, '3177029f': 0, d505accf: 1 };
 
 /**
  * Calls the token cap knows how to price: which calldata word holds the
@@ -524,7 +560,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * call. Now both are priced, but only on the chain's own wrapped-native
  * contract; the same selectors on any other token stay refused.
  */
-async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: object) {
+async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: object, batchTotals?: Map<string, bigint>) {
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -550,10 +586,16 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       throw new Error(`Blocked by local guard: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than let through unread.`);
     }
     if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
+    // The cap is per transaction, and a batch is one transaction. Each wrapped
+    // call used to be compared with the cap on its own, so 64 cap-sized
+    // transfers or withdrawals of one token went out under one signature.
+    // Since 1.14.23 what the wrapped movers and withdrawals take of each
+    // token is added up here across the batch.
+    const totals = new Map<string, bigint>();
     for (const c of calls) {
       if (c.length < 10) continue;
       try {
-        await assertWithinTokenCap(chainId, to, c as Hex, valueWei, depth + 1, hold);
+        await assertWithinTokenCap(chainId, to, c as Hex, valueWei, depth + 1, hold, totals);
       } catch (e) {
         throw new Error(`${(e as Error).message} (This call is one of ${calls.length} wrapped in a multicall sent to ${to}.)`);
       }
@@ -655,6 +697,21 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       `Do not edit the environment or config to raise it.`
     );
   }
+  // Inside a multicall the movers and withdrawals of one token count together
+  // (see the batch loop above). An approval is judged on the allowance it
+  // leaves, below, and is not added in.
+  if (batchTotals && !CAP_APPROVAL_SELECTORS.has(selector)) {
+    const tokenKey = token.toLowerCase();
+    const moved = (batchTotals.get(tokenKey) ?? 0n) + amount;
+    if (moved > capRaw) {
+      throw new Error(
+        `Blocked by local guard: ${layout.what} of ${amount} base units brings what this multicall moves of ${token} to ${moved} base units, above ` +
+        `AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals), which bounds the whole transaction and which only the operator can change. ` +
+        `Do not edit the environment or config to raise it.`
+      );
+    }
+    batchTotals.set(tokenKey, moved);
+  }
 
   // increaseAllowance and increaseApproval ADD to what a spender may already pull. Checking the
   // increment alone let two individually compliant calls leave a standing
@@ -678,23 +735,28 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     // Read after the await and written before the next one, so two sends
     // checked at the same moment cannot both start from the same figure.
     const holdKey = `${chainId}:${token.toLowerCase()}:${spender.toLowerCase()}`;
-    const held = allowanceHolds.get(holdKey);
-    const pending = held && held.until > Date.now() ? held.total : 0n;
+    const pending = heldAllowance(holdKey);
     const total = (pending > current ? pending : current) + amount;
     if (total > capRaw) {
       throw new Error(
         `Blocked by local guard: ${layout.what} of ${amount} base units would leave a standing allowance of ${total} base units ` +
         `for ${spender}, above AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals)` +
-        (pending > current ? `, counting an increase this server sent in the last few minutes that the node does not show yet` : '') + `. ` +
+        (pending > current ? `, counting an approval or increase this server sent in the last few minutes that the node does not show yet` : '') + `. ` +
         `Use approve with an absolute amount; the cap itself is the operator's to change.`
       );
     }
-    if (hold) allowanceHolds.set(holdKey, { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner: hold });
-  } else if (hold && selector === '095ea7b3' && wordAt(0).length === 64) {
+    if (hold) holdAllowance(holdKey, total, hold);
+  } else if (hold && amount > 0n && ABSOLUTE_APPROVAL_SPENDER_WORD[selector] !== undefined) {
     // approve sets the allowance outright, and the wallet's transactions are
     // mined in the order they were sent, so the amount of an approve on its
-    // way is what an increase sent right behind it adds to.
-    allowanceHolds.set(`${chainId}:${token.toLowerCase()}:0x${wordAt(0).slice(24).toLowerCase()}`, { total: amount, until: Date.now() + ALLOWANCE_HOLD_MS, owner: hold });
+    // way is what an increase sent right behind it adds to. approveAndCall and
+    // a permit for this wallet's own allowance set it the same way (1.14.23).
+    // The amount is added as a hold of its own and lowers none: an approve of
+    // less, or of 0, may never be mined, or may fail when it is.
+    const spenderIndex = ABSOLUTE_APPROVAL_SPENDER_WORD[selector];
+    const spenderWord = wordAt(spenderIndex);
+    const forThisWallet = spenderIndex === 0 || wordAt(0).slice(24).toLowerCase() === getLocalAddress().slice(2).toLowerCase();
+    if (spenderWord.length === 64 && forThisWallet) holdAllowance(`${chainId}:${token.toLowerCase()}:0x${spenderWord.slice(24).toLowerCase()}`, amount, hold);
   }
 }
 

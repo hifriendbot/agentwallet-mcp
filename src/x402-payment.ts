@@ -471,7 +471,25 @@ export function approvalResourceUrl(url: string): string {
  */
 export function authorizationResource(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + u.pathname + u.search;
+  return canonicalOrigin(u) + canonicalPath(u.pathname) + u.search;
+}
+
+/**
+ * 1.14.23: a path with its percent-encoding normalised as RFC 3986 section
+ * 6.2.2 describes. An escape of an unreserved character (a letter, a digit,
+ * "-", ".", "_" or "~") is that character, so "/it%65m" is "/item", and the
+ * hex digits of every other escape are upper-cased, so "/a%2fb" is "/a%2Fb".
+ * The URL parser leaves both as written, which made each spelling a
+ * resource of its own to the one-live-authorization guard. Nothing else is
+ * decoded: "%2F" is not "/", and "%2565" stays "%2565" (the text "%65", not
+ * "e"). The query is left exactly as written, order included, because a
+ * server may give either a meaning.
+ */
+function canonicalPath(pathname: string): string {
+  return pathname.replace(/%[0-9a-fA-F]{2}/g, (esc) => {
+    const ch = String.fromCharCode(parseInt(esc.slice(1), 16));
+    return /^[A-Za-z0-9._~-]$/.test(ch) ? ch : esc.toUpperCase();
+  });
 }
 
 /**

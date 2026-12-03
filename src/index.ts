@@ -241,7 +241,7 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * wraps, so the argument words can be compared with recipients.deny (both
  * 1.14.20, reported privately 2026-12-01).
  */
-type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; scan?: string[] };
+type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; scan?: string[]; wrapped?: string };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
 const WRAPPED_NATIVE_SELECTORS = new Set(['d0e30db0', '2e1a7d4d']);
 
@@ -537,6 +537,63 @@ const UNBOUNDED_APPROVAL = 1n << 128n;
 const UINT256_MAX = (1n << 256n) - 1n;
 
 /**
+ * The unlimited grant a multicall carries, described as the same call is when
+ * it is sent on its own, or null when it carries none. Without a policy the
+ * calls a multicall wraps were never read, so an operator grant or an
+ * unlimited approval that is refused by default on its own went out inside a
+ * batch, in local and in hosted mode, on send, sign and simulate (until
+ * 1.14.23). Only grants are looked for: a bounded call in a batch passes
+ * without a policy as it always has. A batch that cannot be decoded, or that
+ * wraps more than MULTICALL_MAX_CALLS calls, is refused: the contract may
+ * read what this decoder cannot, and the default would then hold for
+ * nothing. A multicall inside the batch is read one level down and a deeper
+ * one is refused. A short amount word in a wrapped approval refuses too, as
+ * it does on the call sent alone.
+ */
+function unlimitedGrantInMulticall(data: string, to: string, chainId: number, depth = 0): DescribedSend | null {
+  const shape = /^0x[0-9a-fA-F]{8}/.test(data) ? MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()] : undefined;
+  if (!shape) return null;
+  const optIn = 'Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy), which also lets a batch through unread. Nothing was signed.';
+  let calls: readonly string[];
+  try {
+    const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
+    calls = decoded[decoded.length - 1] as readonly string[];
+  } catch {
+    throw new Error(`the multicall sent to ${to} could not be decoded into the calls it wraps, so an unlimited approval inside it cannot be ruled out; refused rather than passed unread. ${optIn}`);
+  }
+  if (calls.length > MULTICALL_MAX_CALLS) throw new Error(`the multicall sent to ${to} wraps ${calls.length} calls, more than the ${MULTICALL_MAX_CALLS} that are read for an unlimited approval; refused. ${optIn}`);
+  const isPermit2 = to.toLowerCase() === permit2Address(chainId).toLowerCase();
+  for (const call of calls) {
+    if (!/^0x[0-9a-fA-F]{8}/.test(call)) continue;
+    const s = call.slice(2, 10).toLowerCase();
+    if (MULTICALL_SHAPES[s]) {
+      if (depth > 0) throw new Error(`the multicall sent to ${to} wraps a multicall that wraps another, so an unlimited approval inside it cannot be ruled out; refused rather than read to any depth. ${optIn}`);
+      const inner = unlimitedGrantInMulticall(call, to, chainId, depth + 1);
+      if (inner) return inner;
+      continue;
+    }
+    const layout = SPEND_LAYOUTS[s];
+    if (!layout || layout.kind !== 'approval' || (layout.permit2Only && !isPermit2)) continue;
+    const wordAt = (i: number): string => {
+      const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
+      if (w.length !== 64) throw new Error(`calldata for ${layout.what} inside the multicall sent to ${to} is truncated (word ${i} has ${w.length / 2} bytes, expected 32); refused rather than passed with what it grants unread. ${optIn}`);
+      return w;
+    };
+    // The same two tests describeSend applies to the call sent on its own.
+    const unlimited = layout.operator
+      ? layout.amountIndex < 0 || BigInt('0x' + wordAt(layout.amountIndex)) !== 0n
+      : layout.amountIndex >= 0 && BigInt('0x' + wordAt(layout.amountIndex)) >= UNBOUNDED_APPROVAL;
+    if (!unlimited) continue;
+    const token = layout.tokenIndex === undefined ? to : '0x' + wordAt(layout.tokenIndex).slice(24);
+    return {
+      kind: 'approval', to: '0x' + wordAt(layout.toIndex).slice(24), asset: token, raw: UINT256_MAX.toString(), decimals: 0, unbounded: true,
+      wrapped: `It is ${layout.what} (selector 0x${s}), one of ${calls.length} calls wrapped in a multicall sent to ${to}.`,
+    };
+  }
+  return null;
+}
+
+/**
  * The sum of the `amounts` array of an ERC-1155 safeBatchTransferFrom, read
  * through the caller's word reader so a short word refuses the whole call.
  * `offsetWord` holds the array's byte offset from the start of the arguments.
@@ -554,6 +611,7 @@ function batchTotal(wordAt: (i: number) => string, offsetWord: number): bigint {
 
 async function describeSend(body: Record<string, unknown>, chainId: number): Promise<DescribedSend> {
   if (body.token_mint) {
+    if (!isSolanaChain(chainId)) throw new Error(tokenMintOffSolana(chainId)); // an SPL mint has no meaning on an EVM chain (1.14.23)
     const mint = String(body.token_mint);
     const d = Number(body.token_decimals);
     // The caller's token_decimals only ever confirms the mint's own value: in
@@ -656,6 +714,11 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       for (const call of wrapped ?? [data]) {
         credits.push(...accountsNamedBy(call, to));
       }
+    } else if (!POLICY.path && !isSolanaChain(chainId) && !unlimitedApprovalsAllowed()) {
+      // Without a policy a batch is read for one thing only: the unlimited
+      // grant that is refused by default when sent on its own (1.14.23).
+      const grant = unlimitedGrantInMulticall(data, to, chainId);
+      if (grant) return grant;
     }
     return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(scan.length ? { scan } : {}) };
   }
@@ -782,7 +845,8 @@ function spendInputsOf(d: DescribedSend, chainId: number, tool: string, wallet: 
     );
     if (!unlimitedApprovalsAllowed()) throw new Error(
       `an unlimited approval of ${assetLabel(chainId, d.asset)} to ${d.to} is refused by default: it is a standing grant over the whole balance. ` +
-      `Approve an exact amount instead. Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy). Nothing was signed.`
+      `Approve an exact amount instead. Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy). Nothing was signed.` +
+      (d.wrapped ? ` ${d.wrapped}` : '')
     );
   }
   const base = { tool, mode: anyLocalMode() ? 'local' as const : 'hosted' as const, wallet: anyLocalMode() ? 'local' : wallet, chainId, host: ctx.host ?? null, resource: ctx.resource ?? null };
@@ -908,7 +972,10 @@ async function routeLocally(
   // POST /wallets/{id}/send
   if (method === 'POST' && /^\/wallets\/[^/]+\/send$/.test(rawPath)) {
     const chainId = localChainId(body, qs);
-    const solanaOp = SOLANA_CHAIN_IDS.has(chainId) || Boolean(body?.token_mint);
+    // A mint used to make this a Solana operation whatever chain the body
+    // named; the chain decides now, and a mint beside an EVM chain refuses (1.14.23).
+    if (body?.token_mint && !SOLANA_CHAIN_IDS.has(chainId)) throw new Error(tokenMintOffSolana(chainId));
+    const solanaOp = SOLANA_CHAIN_IDS.has(chainId);
 
     if (solanaOp) {
       if (!isSolanaLocalMode()) refuseMissingLocalKey('solana');
@@ -1574,6 +1641,19 @@ function isSolanaChain(chainId: number): boolean {
 }
 
 /**
+ * The refusal for a send that names an SPL mint and a chain that is not a
+ * Solana one. The send and sign tools dropped the mint there and sent the
+ * value as a native transfer on the EVM chain, and the local router handed
+ * any body with a mint to the Solana signer whatever chain it named (until
+ * 1.14.23). Refused at the tools, at the decoder every send passes and at the
+ * local router.
+ */
+function tokenMintOffSolana(chainId: number): string {
+  return `token_mint names an SPL token, and chain ${chainId} is not a Solana chain (900, 901 or 902); refused rather than sent on chain ${chainId} with the mint dropped. ` +
+    `For a token on an EVM chain use transfer_token, or send_transaction with the token contract as "to" and transfer calldata. Nothing was signed.`;
+}
+
+/**
  * Validate an address — accepts both EVM (0x...) and Solana (Base58).
  */
 function isValidAddress(address: string): boolean {
@@ -1872,7 +1952,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.22',
+    version: '1.14.23',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2045,6 +2125,9 @@ tool(
     // Without a chain id the SPL fields were silently dropped and the server
     // fell back to a native transfer of the same number, to the same address.
     if (token_mint && !chain_id) throw new Error('token_mint needs an explicit Solana chain_id (900 mainnet, 901 devnet).');
+    // With an EVM chain id the mint was dropped the same way and the value went
+    // out as a native transfer on that chain; refused since 1.14.23.
+    if (token_mint && !isSolanaChain(chain_id ?? 0)) throw new Error(tokenMintOffSolana(chain_id ?? 0));
 
     if (isSolanaChain(chain_id ?? 0)) {
       // Solana-specific params
@@ -2093,6 +2176,9 @@ tool(
     // Without a chain id the SPL fields were silently dropped and the server
     // fell back to a native transfer of the same number, to the same address.
     if (token_mint && !chain_id) throw new Error('token_mint needs an explicit Solana chain_id (900 mainnet, 901 devnet).');
+    // With an EVM chain id the mint was dropped the same way and the value went
+    // out as a native transfer on that chain; refused since 1.14.23.
+    if (token_mint && !isSolanaChain(chain_id ?? 0)) throw new Error(tokenMintOffSolana(chain_id ?? 0));
 
     if (isSolanaChain(chain_id ?? 0)) {
       // Solana-specific params
@@ -2617,6 +2703,28 @@ async function resolveTokenDomain(chainId: number, asset: string, extra?: X402Re
   );
 }
 
+/**
+ * 1.14.23: hosts.allow and hosts.deny bind every request pay_x402 and
+ * quote_x402 send, not only the URL the caller passed. safeFetch calls
+ * hostPolicyOnRedirect with each redirect target before it resolves or
+ * contacts it, and a target the policy refuses stops the request there:
+ * until now the lists were asked about the first URL only, so an allowed
+ * endpoint answering with a redirect had the wallet send a GET to a denied
+ * host and hand its answer to the agent.
+ */
+class HostPolicyRefusal extends Error {
+  constructor(readonly host: string, readonly from: string, reason: string) { super(reason); this.name = 'HostPolicyRefusal'; }
+}
+function hostPolicyOnRedirect(target: string, from: string): void {
+  const host = hostOf(target); // safeFetch hands over an absolute URL
+  const verdict = hostAllowed(POL(), host);
+  if (!verdict.ok) throw new HostPolicyRefusal(host, hostOf(from), verdict.reason);
+}
+/** The words every such refusal ends with: which host sent the request there, and that the refused host heard nothing. */
+function redirectRefusedText(e: HostPolicyRefusal): string {
+  return `${e.message} ${e.from} answered with a redirect to that host; the redirect was not followed and nothing was sent to ${e.host}.`;
+}
+
 /** Text an endpoint wrote, bounded so it cannot flood the agent's context. */
 function serverText(s: unknown): string | null {
   if (s === undefined || s === null) return null;
@@ -2765,7 +2873,14 @@ tool(
       if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json';
     }
 
-    const initialRes = await safeFetch(url, reqOptions);
+    let initialRes: Response;
+    try {
+      initialRes = await safeFetch(url, reqOptions, undefined, hostPolicyOnRedirect);
+    } catch (e) {
+      // The same refusal a direct call to that host gets; nothing was signed and the refused host was not contacted.
+      if (e instanceof HostPolicyRefusal) return jsonResponse({ status: null, payment_required: null, payment_made: false, policy_refusal: true, host: e.host, redirected_from: e.from, error: redirectRefusedText(e) });
+      throw e;
+    }
 
     // If not 402, return the response as-is (no payment needed)
     if (initialRes.status !== 402) {
@@ -2928,13 +3043,22 @@ tool(
     const overCapNow = !alreadySigned && !isWithinCap(rawAmount, trustedDecimals, effectiveMax);
     const appr = POL().approval;
     const humanCanLift = overCapNow && anyLocalMode() && !approval_id && Boolean(appr?.max) && amount18 <= policyUnits(appr!.max!);
-    const humanMustConfirm = !alreadySigned && !overCapNow && Boolean(appr?.above) && amount18 > policyUnits(appr!.above!);
+    // approval.above is a dollar figure. An asset the dollar cannot price (the
+    // chain's coin or another token the operator opted in) was compared with
+    // it in its own units, so 0.45 ETH went out unasked under a threshold of
+    // 0.50. Since 1.14.23 such a payment is always put to the human while
+    // approval.above is set.
+    const unpricedForApproval = policyInput.usd === null;
+    const humanMustConfirm = !alreadySigned && !overCapNow && Boolean(appr?.above) && (unpricedForApproval || amount18 > policyUnits(appr!.above!));
+    const confirmWhy = unpricedForApproval
+      ? `The policy's confirmation threshold of ${appr?.above} is in dollars and ${tokenLabel} has no dollar price here, so every payment in it is confirmed.`
+      : `This is above the policy's confirmation threshold of ${appr?.above}.`;
     if (humanCanLift || humanMustConfirm) {
       const verdict = await askHuman([
         `AgentWallet: approve this x402 payment?`,
         `${amount} ${tokenLabel} on chain ${chainId} to ${option.payTo}`,
         `for ${authorizationResource(url)} (${METHOD})`,
-        humanCanLift ? `This is above the per-payment cap of ${effectiveMax}; the policy allows a human to admit up to ${appr!.max}.` : `This is above the policy's confirmation threshold of ${appr!.above}.`,
+        humanCanLift ? `This is above the per-payment cap of ${effectiveMax}; the policy allows a human to admit up to ${appr!.max}.` : confirmWhy,
         option.description ? `The endpoint describes it as (its own words, unverified): ${serverText(option.description)}` : '',
       ].filter(Boolean), (appr?.timeout_seconds ?? 300) * 1000);
       if (verdict !== 'accept') {
@@ -2942,7 +3066,7 @@ tool(
           status: 402, payment_required: true, payment_made: false, human_approval: verdict,
           required_amount: amount, token: tokenLabel, network: option.network, chain_id: chainId, pay_to: option.payTo, max_allowed: effectiveMax,
           error: verdict === 'unsupported'
-            ? `The policy requires a human to approve this payment (${humanCanLift ? 'above the cap' : 'above approval.above'}) but this MCP client did not declare elicitation support, so nobody can be asked; nothing was signed. Use a client that supports elicitation, or the operator can change the policy.`
+            ? `The policy requires a human to approve this payment (${humanCanLift ? 'above the cap' : unpricedForApproval ? `approval.above is in dollars and ${tokenLabel} has no dollar price` : 'above approval.above'}) but this MCP client did not declare elicitation support, so nobody can be asked; nothing was signed. Use a client that supports elicitation, or the operator can change the policy.`
             : `The human ${verdict === 'decline' ? 'declined' : 'did not answer in time or cancelled'}; nothing was signed. Do not retry without a reason to expect a different answer.`,
         });
       }
@@ -3209,13 +3333,19 @@ tool(
 
     let retryRes: Response;
     try {
-      retryRes = await safeFetch(url, retryOptions);
+      retryRes = await safeFetch(url, retryOptions, undefined, hostPolicyOnRedirect);
     } catch (e) {
       // The authorization has already been handed over; say so instead of a bare transport error.
-      if (ledgerSeq !== null && (authorization || uptoAuth)) LEDGER.settle(ledgerSeq, 'unknown', (e as Error).message);
+      // 1.14.23: that includes a paid request the addressed origin answered with a redirect to
+      // a host the policy refuses. The redirect is not followed, and the payment stays "unknown"
+      // because the addressed origin holds the payment header.
+      const hopRefused = e instanceof HostPolicyRefusal ? e : null;
+      const why = hopRefused ? redirectRefusedText(hopRefused) : (e as Error).message;
+      if (ledgerSeq !== null && (authorization || uptoAuth)) LEDGER.settle(ledgerSeq, 'unknown', why);
       return jsonResponse({
         status: 0, payment_required: true, payment_made: null, payment_outcome: 'unknown', ledger_seq: ledgerSeq,
-        error: `The paid request could not be completed: ${(e as Error).message}. The authorization was already sent; it stays cached, and calling pay_x402 again with the same URL inside its window re-sends the same one rather than signing a new one.`,
+        ...(hopRefused ? { policy_refusal: true, host: hopRefused.host, redirected_from: hopRefused.from } : {}),
+        error: `The paid request could not be completed: ${why}${hopRefused ? '' : '.'} The authorization was already sent; it stays cached, and calling pay_x402 again with the same URL inside its window re-sends the same one rather than signing a new one.`,
         authorization: authorization ? { nonce: authorization.nonce, valid_before: authorization.validBefore } : (uptoAuth ? { scheme: 'upto', nonce: uptoAuth.nonce, deadline: uptoAuth.deadline } : null),
         tx_hash: txHash ?? null, amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
       });
@@ -3239,13 +3369,17 @@ tool(
         claimedAboveMax = /^\d+$/.test(claimedStr) ? BigInt(claimedStr) > BigInt(rawAmount) : BigInt(parseUnits(claimedStr, trustedDecimals)) > BigInt(rawAmount);
       } catch { claimedAboveMax = false; }
     }
-    if (retryCrossOrigin) {
-      retryError = `The paid request was redirected to another origin (${new URL(retryServedFrom).origin}); the payment header is never forwarded across origins, so this response did not see the payment.`;
-    }
     if (retryRes.status === 402) {
       const again = parsePaymentRequired(n => retryRes.headers.get(n), retryParsed);
       retryError = serverText(String(again?.error || (retryParsed as { error?: string } | null)?.error || 'Payment was not accepted (no reason given).')) as string;
       if (payerDelegationInfo && /signature/i.test(retryError)) retryError += ` Likely cause: ${payerDelegationInfo.warning}`;
+    }
+    if (retryCrossOrigin) {
+      // 1.14.23: set last, so another origin's own 402 text cannot stand in for it, and worded for
+      // what happened. The first hop always carries the payment header to the addressed origin, so
+      // that origin can settle; only the origin it redirected to never saw the header. The outcome
+      // is "unknown" (see settlementVerdict), where it used to read "not_delivered".
+      retryError = `The addressed origin received the payment header and then redirected to another origin (${new URL(retryServedFrom).origin}). It can settle the authorization until it expires, so the outcome is unknown; this answer came from the other origin, which was not sent the payment header. Calling pay_x402 again with the same arguments re-sends the same authorization and signs nothing new.`;
     }
     // A signed authorization's fate goes on the ledger; a broadcast transfer was settled by the /send hook already.
     if (ledgerSeq !== null && (authorization || uptoAuth)) LEDGER.settle(ledgerSeq, verdict.outcome, retryError);
@@ -3640,12 +3774,28 @@ tool(
     await assertPublicUrl(url);
     const opts: RequestInit = { method, headers: reqHeaders, signal: AbortSignal.timeout(30_000) };
     if (reqBody && method !== 'GET') { opts.body = reqBody; if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json'; }
-    const res = await safeFetch(url, opts);
-    if (res.status !== 402) {
-      return jsonResponse({ status: res.status, payment_required: false, host, note: 'The endpoint did not ask for payment on this request.', server_text_is_untrusted: true });
+    let res: Response;
+    try {
+      res = await safeFetch(url, opts, undefined, hostPolicyOnRedirect);
+    } catch (e) {
+      // 1.14.23: a redirect to a host the policy refuses is refused like a direct quote of that host, before it is contacted.
+      if (e instanceof HostPolicyRefusal) return jsonResponse({ status: null, payment_required: null, would_pay: false, policy_refusal: true, host: e.host, redirected_from: e.from, error: redirectRefusedText(e) });
+      throw e;
     }
     const servedFrom = finalUrlOf(res, url);
-    if (new URL(servedFrom).origin !== new URL(url).origin) {
+    const redirectedOrigin = new URL(servedFrom).origin !== new URL(url).origin ? new URL(servedFrom).origin : null;
+    if (res.status !== 402) {
+      // 1.14.23: `host` is the host that was asked. When another origin answered, the result says so and names it, where it used to read as the asked host's own answer.
+      return jsonResponse({
+        status: res.status, payment_required: false, host,
+        ...(redirectedOrigin ? { final_url: servedFrom } : {}),
+        note: redirectedOrigin
+          ? `The endpoint redirected to another origin (${redirectedOrigin}), and that origin's answer did not ask for payment.`
+          : 'The endpoint did not ask for payment on this request.',
+        server_text_is_untrusted: true,
+      });
+    }
+    if (redirectedOrigin) {
       return jsonResponse({ status: 402, payment_required: true, would_pay: false, error: `The endpoint redirected to another origin (${new URL(servedFrom).origin}) before asking for payment; pay_x402 would refuse it too.`, final_url: servedFrom });
     }
     const text = await readBounded(res, PAYWALL_MAX_CHARS, 'The endpoint');
@@ -3688,6 +3838,9 @@ tool(
         if (anyLocalMode() && appr?.max && a18 <= policyUnits(appr.max)) human = `above the cap of ${cap}; the policy lets the human at the client admit it (up to ${appr.max}) through elicitation`;
         else if (!anyLocalMode()) human = `above the cap of ${cap}; a hosted wallet can email its owner for approval (request_approval)`;
         else refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY) and no policy approval.max admits it.`);
+      } else if (appr?.above && usdOf(chainId, tokenAddress, rawAmount, trustedDecimals) === null) {
+        // An asset the dollar threshold cannot price is always confirmed, as pay_x402 does (1.14.23).
+        human = `${tokenLabel} has no dollar price here and the policy's confirmation threshold of ${appr.above} is in dollars, so every payment in it is confirmed; the human at the client will be asked through elicitation`;
       } else if (appr?.above && a18 > policyUnits(appr.above)) human = `above the policy's confirmation threshold of ${appr.above}; the human at the client will be asked through elicitation`;
       const hostRule = hostAllowed(POL(), host);
       if (!hostRule.ok) refusals.push(hostRule.reason);
@@ -3739,7 +3892,8 @@ tool(
 tool(
   'list_payments',
   'Spends recorded in this wallet\'s ledger (x402 payments, transfers, auto-pay), newest first, each with its latest outcome ' +
-    '(signed, settled, declined, unknown, broadcast, void). The ledger is a hash-chained append-only file when AGENTWALLET_LEDGER or a policy names one; otherwise this process only.',
+    '(signed, settled, declined, unknown, broadcast, void). A payment answered "paid" keeps that outcome when a re-sent request is answered otherwise later; the later answer is shown as last_retry. ' +
+    'The ledger is a hash-chained append-only file when AGENTWALLET_LEDGER or a policy names one; otherwise this process only.',
   {
     limit: z.number().int().min(1).max(500).default(50),
     host: z.string().max(253).optional().describe('Only payments to this endpoint host'),

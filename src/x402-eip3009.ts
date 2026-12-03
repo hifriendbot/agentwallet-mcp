@@ -302,9 +302,20 @@ export function sanitizeRequired(req: X402PaymentRequired): X402PaymentRequired 
   return { ...req, accepts };
 }
 
-/** What the paid retry proved. The server's own claim never makes a refused request "paid". */
-export function settlementVerdict(status: number, settlement: { success?: unknown } | null, crossOrigin: boolean): { payment_made: boolean; outcome: 'paid' | 'refused' | 'server_reports_failure' | 'not_delivered' } {
-  if (crossOrigin) return { payment_made: false, outcome: 'not_delivered' };
+/**
+ * What the paid retry proved. The server's own claim never makes a refused request "paid".
+ *
+ * 1.14.23: an answer that came from another origin proves nothing either
+ * way, so it is "unknown" with payment_made null, the shape a paid request
+ * that failed in transport already has. The first hop of the paid request
+ * always goes to the addressed origin with the payment header, so that
+ * origin holds the authorization and can settle it until it expires. This
+ * case used to be labelled "not_delivered" with payment_made false, which
+ * said the opposite. No path produces "not_delivered" any more; ledgers
+ * written before 1.14.23 may still carry it.
+ */
+export function settlementVerdict(status: number, settlement: { success?: unknown } | null, crossOrigin: boolean): { payment_made: boolean | null; outcome: 'paid' | 'refused' | 'server_reports_failure' | 'unknown' } {
+  if (crossOrigin) return { payment_made: null, outcome: 'unknown' };
   if (status < 200 || status >= 300) return { payment_made: false, outcome: 'refused' };
   if (settlement && settlement.success === false) return { payment_made: false, outcome: 'server_reports_failure' };
   return { payment_made: true, outcome: 'paid' };

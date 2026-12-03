@@ -31,7 +31,9 @@ ok('payment_made: a 402 on the paid retry is never "paid", whatever the settleme
   assert.deepStrictEqual(settlementVerdict(200, { success: false, errorReason: 'settlement_failed' }, false), { payment_made: false, outcome: 'server_reports_failure' });
   assert.deepStrictEqual(settlementVerdict(200, { success: 'true' }, false), { payment_made: true, outcome: 'paid' });
   assert.deepStrictEqual(settlementVerdict(200, null, false), { payment_made: true, outcome: 'paid' });
-  assert.deepStrictEqual(settlementVerdict(200, { success: true }, true), { payment_made: false, outcome: 'not_delivered' });
+  // 1.14.23: an answer from another origin is "unknown" with payment_made null (it read "not_delivered" and false before): the addressed origin received the payment header on the first hop.
+  assert.deepStrictEqual(settlementVerdict(200, { success: true }, true), { payment_made: null, outcome: 'unknown' });
+  assert.deepStrictEqual(settlementVerdict(402, { success: true }, true), { payment_made: null, outcome: 'unknown' });
 });
 ok('legacy receipt flow: API host and listed origins only', () => {
   const api = 'https://hifriendbot.com/wp-json/agentwallet/v1';

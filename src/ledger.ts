@@ -60,6 +60,8 @@ export interface FollowEntry {
   hash: string;
 }
 export type Entry = SpendEntry | FollowEntry;
+/** What a re-sent request was answered after its payment had already been answered "paid" (see Ledger.payments). */
+export interface LastRetry { outcome: string; detail: string | null; at: string }
 
 const GENESIS = '0'.repeat(64);
 const MAX_LINE = 16 * 1024;
@@ -436,11 +438,32 @@ export class Ledger {
 
   size(): number { this.sync(); return this.entries.length; }
 
-  /** Spends newest first with their latest follow-up folded in, from a fresh read. */
+  /**
+   * Spends newest first with their latest follow-up folded in, from a fresh read.
+   *
+   * 1.14.23: a "paid" answer stays. A repeat call inside the window re-sends
+   * the same authorization and settles that request's answer onto the same
+   * spend; an endpoint that already settled the nonce answers the repeat with
+   * a refusal, and the latest line used to win, so a paid payment read
+   * "refused" here and in the receipts. A later settle line that is not
+   * "paid" is now shown beside the payment as last_retry and does not replace
+   * its outcome. The file is unchanged: it holds every line in order, and the
+   * budget sums never read an outcome.
+   */
   payments(opts: { limit: number; host?: string; outcome?: string; since?: number }): Array<Record<string, unknown>> {
     this.sync();
     const follow = new Map<number, FollowEntry>();
-    for (const e of this.entries) if (e.kind !== 'spend') follow.set((e as FollowEntry).ref, e as FollowEntry);
+    const retries = new Map<number, LastRetry>();
+    for (const e of this.entries) {
+      if (e.kind === 'spend') continue;
+      const f = e as FollowEntry;
+      const held = follow.get(f.ref);
+      if (held && held.kind === 'settle' && held.outcome === 'paid' && f.kind === 'settle' && f.outcome !== 'paid') {
+        retries.set(f.ref, { outcome: f.outcome, detail: f.detail, at: f.ts });
+        continue;
+      }
+      follow.set(f.ref, f);
+    }
     const out: Array<Record<string, unknown>> = [];
     for (let i = this.entries.length - 1; i >= 0 && out.length < opts.limit; i--) {
       const e = this.entries[i];
@@ -451,7 +474,8 @@ export class Ledger {
       const outcome = f ? f.outcome : 'signed';
       if (opts.outcome !== undefined && outcome !== opts.outcome) continue;
       const { prev: _p, hash: _h, kind: _k, ...rest } = e;
-      out.push({ ...rest, outcome, outcome_detail: f?.detail ?? null, outcome_at: f?.ts ?? null });
+      const retry = retries.get(e.seq);
+      out.push({ ...rest, outcome, outcome_detail: f?.detail ?? null, outcome_at: f?.ts ?? null, ...(retry ? { last_retry: retry } : {}) });
     }
     return out;
   }
