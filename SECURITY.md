@@ -6,7 +6,7 @@ AgentWallet moves money on behalf of software. Everything below exists because o
 
 Email **security@hifriendbot.com**. Do not open a public issue for anything exploitable.
 
-We pay for real findings in USDC on Base, per the tiers published at https://hifriendbot.com/wallet/#security: $50 (low), $150 (medium), $500 (high or critical). Two researchers have been paid through this channel in 2026. We answer within three business days and credit you in the changelog unless you ask us not to. Several reports that share one root cause are one finding and are paid once, at the tier of the worst of them; say in each report which of yours it belongs with.
+We pay for real findings in USDC on Base, per the tiers published at https://hifriendbot.com/wallet/#security: $50 (low), $150 (medium), $500 (high or critical). Two researchers have been paid through this channel in 2026. We answer within three business days. Several reports that share one root cause are one finding and are paid once, at the tier of the worst of them; say in each report which of yours it belongs with.
 
 ### What the spend policy's calldata classifier is, and what counts as a finding in it
 
