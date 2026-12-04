@@ -1267,7 +1267,16 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     throw e;
   }
   if (res.status >= 300 && res.status < 400) {
-    throw new Error(`The AgentWallet API host answered ${path} with a redirect (HTTP ${res.status}); refusing to follow it.`);
+    const refusedRedirect = `The AgentWallet API host answered ${path} with a redirect (HTTP ${res.status}); refusing to follow it.`;
+    // A redirect is not the host's own refusal either. On a send or a sign
+    // the request reached something that answered for the host, and a proxy
+    // in front of a custodian can pass the request on and still answer 3xx,
+    // so the spend stays counted, as it does for a 5xx. Until 1.14.25 this
+    // branch threw before that was decided and the reservation was voided.
+    if (method === 'POST' && /^\/wallets\/[^/]+\/(send|sign)(\?|$)/.test(path)) {
+      throw markMaybeLive(new Error(`${refusedRedirect} The request reached the host before it redirected, so a transaction may be live; the spend stays counted. Check the wallet's history before retrying.`));
+    }
+    throw new Error(refusedRedirect);
   }
   // The host has answered a send or a sign with something other than its own
   // refusal (a 4xx): it took the request, and the custodian may have
@@ -1658,6 +1667,17 @@ function isSolanaChain(chainId: number): boolean {
  * 1.14.23). Refused at the tools, at the decoder every send passes and at the
  * local router.
  */
+/**
+ * 1.14.25: calldata beside a Solana chain id. `data` is EVM calldata and means
+ * nothing to a Solana transfer; send_transaction and sign_transaction left it
+ * out of the request, so the value went out as a plain native transfer and
+ * the result read as if the described call had been made.
+ */
+function dataOnSolana(chainId: number): string {
+  return `data is EVM calldata, and chain ${chainId} is a Solana chain, where this tool makes native and SPL transfers only; refused rather than sent as a plain transfer with the calldata dropped. ` +
+    `Leave data out to transfer SOL, or set token_mint for an SPL token. Nothing was signed.`;
+}
+
 function tokenMintOffSolana(chainId: number): string {
   return `token_mint names an SPL token, and chain ${chainId} is not a Solana chain (900, 901 or 902); refused rather than sent on chain ${chainId} with the mint dropped. ` +
     `For a token on an EVM chain use transfer_token, or send_transaction with the token contract as "to" and transfer calldata. Nothing was signed.`;
@@ -1962,7 +1982,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.24',
+    version: '1.14.25',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2138,6 +2158,7 @@ tool(
     // With an EVM chain id the mint was dropped the same way and the value went
     // out as a native transfer on that chain; refused since 1.14.23.
     if (token_mint && !isSolanaChain(chain_id ?? 0)) throw new Error(tokenMintOffSolana(chain_id ?? 0));
+    if (isSolanaChain(chain_id ?? 0) && data && data !== '0x') throw new Error(dataOnSolana(chain_id ?? 0));
 
     if (isSolanaChain(chain_id ?? 0)) {
       // Solana-specific params
@@ -2189,6 +2210,7 @@ tool(
     // With an EVM chain id the mint was dropped the same way and the value went
     // out as a native transfer on that chain; refused since 1.14.23.
     if (token_mint && !isSolanaChain(chain_id ?? 0)) throw new Error(tokenMintOffSolana(chain_id ?? 0));
+    if (isSolanaChain(chain_id ?? 0) && data && data !== '0x') throw new Error(dataOnSolana(chain_id ?? 0));
 
     if (isSolanaChain(chain_id ?? 0)) {
       // Solana-specific params

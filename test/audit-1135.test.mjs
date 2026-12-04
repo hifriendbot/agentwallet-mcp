@@ -102,13 +102,14 @@ try {
   });
   await refused('decimals() answered with JSON-RPC -32603 refuses unpriced calldata', async () => {
     // viem retries an "internal error" a few times before giving up; the node keeps answering it.
+    // The refusal is a throw, so the answers viem did not use are dropped in a finally: left in the queue they would answer the next case.
     for (let i = 0; i < 6; i++) rpcQueue.push({ payload: { error: { code: -32603, message: 'Internal error' } } });
-    await localSend(8453, TOKEN(), 0n, BURN);
-    rpcQueue.length = 0;
+    try { await localSend(8453, TOKEN(), 0n, BURN); } finally { rpcQueue.length = 0; }
   }, /could not be reached to classify/);
   await refused('an empty JSON-RPC envelope refuses too', async () => {
-    rpcQueue.push({ raw: '{}' });
-    await localSend(8453, TOKEN(), 0n, BURN);
+    // viem 2.58 retries an envelope with neither result nor error, like the -32603 above; the node keeps answering it.
+    for (let i = 0; i < 6; i++) rpcQueue.push({ raw: '{}' });
+    try { await localSend(8453, TOKEN(), 0n, BURN); } finally { assert.ok(rpcQueue.length < 6, 'the probe asked at least once'); rpcQueue.length = 0; }
   }, /could not be reached to classify/);
   await refused('result "" refuses too', async () => {
     rpcQueue.push({ payload: { result: '' } });

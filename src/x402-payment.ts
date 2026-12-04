@@ -451,7 +451,7 @@ export interface ApprovalWant {
 /** The url stored with an approval request: origin and path only, never userinfo or a query (round 3). */
 export function approvalResourceUrl(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + u.pathname;
+  return canonicalOrigin(u) + canonicalPath(u.pathname); // the same spelling authorizationResource keys on (1.14.25)
 }
 
 /**

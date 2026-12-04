@@ -932,17 +932,30 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
   try { gas = await pub.estimateGas(base); } catch (e) { return refuse('estimate_gas (the call would revert or the balance cannot cover it)', e); }
   let returnData = '0x';
   try { returnData = (await pub.call(base)).data ?? '0x'; } catch (e) { return refuse('eth_call', e); }
-  let perGas = 0n;
-  try { const est = await pub.estimateFeesPerGas(); perGas = est.maxFeePerGas; } catch { try { perGas = (await pub.estimateFeesPerGas({ type: 'legacy' })).gasPrice ?? 0n; } catch { perGas = 0n; } }
+  // A node that quotes no fee at all is a refusal here, as it is on the send
+  // path, where the same failure stops the send. Until 1.14.25 it was read as
+  // a fee of 0, which passes every fee cap, and the answer said ok.
+  let perGas: bigint;
+  try { const est = await pub.estimateFeesPerGas(); perGas = est.maxFeePerGas; } catch {
+    try {
+      const legacy = (await pub.estimateFeesPerGas({ type: 'legacy' })).gasPrice;
+      if (typeof legacy !== 'bigint') throw new Error('the node quoted no gas price');
+      perGas = legacy;
+    } catch (e) { return refuse('fee_estimate (the node did not quote a fee, so a send would stop here too)', e); }
+  }
   const worst = gas * perGas;
   const feeCap = feeCapWei();
   guards.fee_cap = worst > feeCap ? `would refuse: ${formatUnits(worst, 18)} > ${formatUnits(feeCap, 18)}` : 'ok';
   let balance: bigint;
   try { balance = await pub.getBalance({ address: account.address }); } catch (e) { return refuse('balance', e); }
+  // The balance is part of the verdict since 1.14.25: a send the wallet cannot
+  // pay for is not one to go ahead with. It used to be a separate field beside an ok of true.
+  const covers = balance >= valueWei + worst;
+  guards.balance = covers ? 'ok' : `would fail: the wallet holds ${formatUnits(balance, 18)} and the value plus the worst-case fee is ${formatUnits(valueWei + worst, 18)}`;
   return {
-    ok: worst <= feeCap, chain_id: chainId, from: account.address, to, value: valueWei.toString(), signed: false, broadcast: false,
+    ok: worst <= feeCap && covers, chain_id: chainId, from: account.address, to, value: valueWei.toString(), signed: false, broadcast: false,
     gas: gas.toString(), max_fee_per_gas: perGas.toString(), worst_case_fee: formatUnits(worst, 18), fee_cap: formatUnits(feeCap, 18),
-    native_balance: formatUnits(balance, 18), balance_covers_value_and_fee: balance >= valueWei + worst,
+    native_balance: formatUnits(balance, 18), balance_covers_value_and_fee: covers,
     return_data: returnData.length > 2000 ? returnData.slice(0, 2000) + '…' : returnData, guards,
   };
 }

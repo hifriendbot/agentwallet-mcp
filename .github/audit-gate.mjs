@@ -14,17 +14,7 @@
  */
 import { spawnSync } from 'node:child_process';
 
-const ALLOWED = [
-  {
-    id: 'GHSA-37g9-w4hg-h9qr',
-    pkg: 'ws',
-    until: '2026-12-15',
-    why: 'viem pins ws 8.21.0 exactly and has no release with the fixed ws yet (2.58.8 is the latest). ' +
-      'This package depends on ws ^8.23.1 itself, so every other path resolves to a fixed ws. Nothing loads ' +
-      'the copy under viem: viem reaches ws only through isows, which resolves to the fixed copy, and this ' +
-      'server never opens a viem WebSocket transport.',
-  },
-];
+const ALLOWED = []; // each entry: { id: 'GHSA-...', pkg: 'name', until: 'YYYY-MM-DD', why: '...' }
 
 const today = (process.env.AUDIT_GATE_TODAY || new Date().toISOString().slice(0, 10));
 const run = spawnSync('npm audit --omit=dev --json', { encoding: 'utf8', shell: true, maxBuffer: 64 * 1024 * 1024 }); // a fixed string; npm is a .cmd on Windows
