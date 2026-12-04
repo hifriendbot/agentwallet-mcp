@@ -113,7 +113,7 @@ export function buildAuthorization(
   nonce: `0x${string}` = createNonce(),
 ): Eip3009Authorization {
   const value = requiredAmount(req);
-  if (!/^\d+$/.test(value)) throw new Error(`x402: invalid required amount "${value}" (expected integer base units).`);
+  if (!/^\d{1,78}$/.test(value)) throw new Error(`x402: invalid required amount "${value.slice(0, 80)}" (expected integer base units).`);
   if (!/^0x[0-9a-fA-F]{40}$/.test(req.payTo)) throw new Error(`x402: payTo is not an EVM address: "${req.payTo}".`);
   // The server's window is honoured up to maxAuthWindowSeconds (default one
   // hour): an authorization is a signed claim on funds, and a hostile server
@@ -285,8 +285,12 @@ export function sanitizeRequired(req: X402PaymentRequired): X402PaymentRequired 
     // Entries that can never be paid are dropped here, so their junk never reaches an error message (round 6).
     if (!/^0x[0-9a-fA-F]{40}$/.test(payTo) && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(payTo)) continue;
     if (typeof o.asset === 'string' && o.asset !== '' && !/^0x[0-9a-fA-F]{40}$/.test(o.asset) && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(o.asset)) continue;
-    const amountField = str(o.maxAmountRequired) ?? str(o.amount);
-    if (amountField !== undefined && !/^\d{1,78}$/.test(amountField)) continue;
+    // Both spellings are bounded, each on its own. Until 1.14.24 only the
+    // first one present was, while requiredAmount reads `amount` first, so
+    // an entry with a valid maxAmountRequired could carry an `amount` of any
+    // length into the cap check and the signer.
+    const amountFields = [str(o.maxAmountRequired), str(o.amount)];
+    if (amountFields.some(v => v !== undefined && !/^\d{1,78}$/.test(v))) continue;
     const extraIn = (o.extra && typeof o.extra === 'object' && !Array.isArray(o.extra)) ? o.extra as Record<string, unknown> : undefined;
     const extra: Record<string, unknown> | undefined = extraIn ? { ...extraIn } : undefined;
     if (extra) for (const k of ['token', 'name', 'version', 'facilitatorAddress', 'spender', 'permit2']) { if (k in extra && typeof extra[k] !== 'string') delete extra[k]; }

@@ -70,7 +70,7 @@ export function buildUptoAuthorization(
   const facilitator = facilitatorAddressOf(req);
   if (!facilitator) throw new Error('x402 upto: the payment requirements carry no extra.facilitatorAddress, so the authorization cannot be bound to a facilitator.');
   const amount = String(req.amount ?? req.maxAmountRequired ?? '');
-  if (!/^\d+$/.test(amount)) throw new Error(`x402 upto: invalid amount "${amount}" (expected integer base units).`);
+  if (!/^\d{1,78}$/.test(amount)) throw new Error(`x402 upto: invalid amount "${amount.slice(0, 80)}" (expected integer base units).`);
   if (!/^0x[0-9a-fA-F]{40}$/.test(req.payTo)) throw new Error(`x402 upto: payTo is not an EVM address: "${req.payTo}".`);
   const requested = Number.isFinite(req.maxTimeoutSeconds) && (req.maxTimeoutSeconds as number) > 0 ? Math.floor(req.maxTimeoutSeconds as number) : 300;
   const timeout = Math.max(Math.min(requested, maxAuthWindowSeconds()), Math.min(60, maxAuthWindowSeconds())); // see buildAuthorization

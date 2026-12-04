@@ -16,7 +16,7 @@
  * configured refuses every spend until the operator looks at the file, and a
  * file that no longer holds what this process wrote is refused the same way.
  */
-import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, utimesSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost, hostMatches } from './policy.js';
 
@@ -69,6 +69,10 @@ const MAX_LINE = 16 * 1024;
 const LOCK_WAIT_MS = 10_000;
 /** A lock older than this was left by a process that died holding it. */
 const LOCK_STALE_MS = 30_000;
+/** How many times a write starts over after finding its lock was taken over while it was still reading. */
+const LOCK_LOST_TRIES = 3;
+/** The lock this write took now belongs to another process (see Ledger.assertLockHeld). */
+class LockLost extends Error {}
 /** What a lock file holds: the holder's pid and a random token, so a release can tell its own lock from one taken after it. */
 function lockToken(): string { return `${process.pid} ${randomBytes(8).toString('hex')}`; }
 /** The lock file as one thing to compare: its mtime and its first line. null when it is gone. */
@@ -137,6 +141,8 @@ export class Ledger {
   integrity: string | null = null;
   private webhook: { url: string; secret: string } | null = null;
   private lockWaitMs = LOCK_WAIT_MS;
+  /** The lock a write in progress took: its file and the token written into it. null between writes. */
+  private held: { lockPath: string; token: string } | null = null;
 
   constructor(path: string | null, webhook?: { url: string; secret: string } | null, opts?: LedgerOptions) {
     this.path = path;
@@ -196,7 +202,10 @@ export class Ledger {
       try {
         const fd = openSync(lockPath, 'wx', 0o600);
         try { writeSync(fd, `${token} ${new Date().toISOString()}\n`); } finally { closeSync(fd); }
+        const held = { lockPath, token };
+        this.held = held;
         return () => {
+          if (this.held === held) this.held = null;
           if (!lockIdentity(lockPath)?.line.startsWith(token + ' ')) return; // reclaimed as stale and retaken, or already gone
           try { unlinkSync(lockPath); } catch { /* already gone */ }
         };
@@ -248,8 +257,46 @@ export class Ledger {
     }
   }
 
+  /**
+   * Is the lock still this write's own? A waiter takes a lock for stale by
+   * its age alone, so a holder whose read of the file outlasted the stale
+   * window (a very large ledger on a slow or loaded host) could find another
+   * process had taken the lock over, read the file as it stood before, and
+   * written its own line. Appending then would put a second line on the same
+   * `prev`: two spends passed against one budget, and a chain that no longer
+   * verifies. Since 1.14.24 every append asks first, and a write that lost
+   * its lock starts over from a fresh read (underLock). The lock is made
+   * young again before the second look, so a waiter that had just judged it
+   * stale sees a lock that changed and leaves it alone; what remains is the
+   * same stat-and-unlink step reclaimStale describes.
+   */
+  private assertLockHeld(): void {
+    const h = this.held;
+    const mine = (): boolean => !!h && !!lockIdentity(h.lockPath)?.line.startsWith(h.token + ' ');
+    if (!mine()) throw new LockLost();
+    try { const now = new Date(); utimesSync(h!.lockPath, now, now); } catch { /* gone meanwhile; the second look says so */ }
+    if (!mine()) throw new LockLost();
+  }
+
+  /** Take the lock, read the file afresh and do the work; start over when the lock was lost before the work could write. */
+  private underLock<T>(work: () => T): T {
+    for (let attempt = 1; ; attempt++) {
+      const unlock = this.lock();
+      try {
+        this.sync(true);
+        return work();
+      } catch (e) {
+        if (!(e instanceof LockLost)) throw e;
+        if (attempt >= LOCK_LOST_TRIES) {
+          throw new Error(`The ledger at ${this.path} could not be written: ${LOCK_LOST_TRIES} times in a row another agentwallet-mcp process took the lock over while this one was still reading the file (a read that outlasts ${LOCK_STALE_MS / 1000} s is taken for a process that died). Nothing was recorded or signed.`);
+        }
+      } finally { unlock(); }
+    }
+  }
+
   private append(body: Omit<Entry, 'hash' | 'prev' | 'seq' | 'ts'> & Record<string, unknown>): Entry {
     if (this.integrity) throw new Error(`The ledger at ${this.path} is not intact (${this.integrity}); refusing to record or spend until the operator has looked at it.`);
+    if (this.path) this.assertLockHeld();
     const full = { seq: this.seq + 1, ts: new Date().toISOString(), ...body, prev: this.last } as Omit<Entry, 'hash'>;
     const hash = hashOf(this.last, full as unknown as Record<string, unknown>);
     const entry = { ...full, hash } as Entry;
@@ -407,9 +454,7 @@ export class Ledger {
 
   /** Re-read, check and record in one step under the lock. Returns the spend's seq. */
   reserve(input: ReserveInput, limits: Limits): number {
-    const unlock = this.lock();
-    try {
-      this.sync(true);
+    return this.underLock(() => {
       const c = this.evaluate(input, limits, Date.now());
       if (!c.ok) throw new Error(c.reason);
       const amount = human(rawToUnits(input.raw, input.decimals));
@@ -418,13 +463,12 @@ export class Ledger {
         amount, raw: input.raw, usd: input.usd, to: input.to, host: input.host, resource: input.resource, method: input.method, proof: input.proof ?? null,
       });
       return e.seq;
-    } finally { unlock(); }
+    });
   }
 
   /** A follow-up line, written under the lock after a fresh read so it chains onto whatever any process wrote last. */
   private follow(body: Omit<FollowEntry, 'hash' | 'prev' | 'seq' | 'ts'>): void {
-    const unlock = this.lock();
-    try { this.sync(true); this.append(body as unknown as Omit<Entry, 'hash' | 'prev' | 'seq' | 'ts'> & Record<string, unknown>); } finally { unlock(); }
+    this.underLock(() => { this.append(body as unknown as Omit<Entry, 'hash' | 'prev' | 'seq' | 'ts'> & Record<string, unknown>); });
   }
 
   /** The spend never happened (signing or broadcast failed before anything left this process). */

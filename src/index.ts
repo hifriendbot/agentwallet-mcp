@@ -660,10 +660,15 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       // contract on the chain (reported privately 2026-11-30).
       const called = layout.tokenIndex === undefined ? {} : { called: to, ...(layout.permit2Only ? {} : { calledAs: layout.what }) };
       if (layout.operator) {
-        // setApprovalForAll(operator, false) takes a grant away and moves
-        // nothing: a zero-value call to the collection, reserving nothing.
+        // setApprovalForAll(operator, false), setOperator(operator, false)
+        // and a DAI permit with allowed false take a grant away and reserve
+        // nothing. What the selector does is the called contract's own
+        // business, so under a policy it is a call the policy cannot price
+        // like any other: the contract must be listed (or unknown_calls set
+        // to "allow") and its words are compared with recipients.deny. Until
+        // 1.14.24 it went out at any contract with neither check made.
         const granted = layout.amountIndex < 0 || BigInt('0x' + wordAt(layout.amountIndex)) !== 0n;
-        if (!granted) return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId) };
+        if (!granted) return describeUnpriced(data, to, value, chainId);
         return { kind: 'approval', to: counterparty, asset: token, raw: UINT256_MAX.toString(), decimals: 0, unbounded: true, ...(carried ? { carried } : {}), ...called };
       }
       const amount = layout.amountIndex < 0 ? 1n : layout.batch ? batchTotal(wordAt, layout.amountIndex) : BigInt('0x' + wordAt(layout.amountIndex));
@@ -695,34 +700,39 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       );
     }
   }
-  if (data && data !== '0x') {
-    // A shape the table does not know. Under a policy it is refused unless
-    // the operator listed the contract (assertSendTarget, 1.14.11); the
-    // chain's wrapped-native deposit and withdraw are known shapes, since
-    // wrap_eth and unwrap_eth build them.
-    const selector = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(0, 10).toLowerCase() : data.slice(0, 10);
-    const isWrapped = to.toLowerCase() === wrappedNativeAddress(chainId) && WRAPPED_NATIVE_SELECTORS.has(selector.slice(2));
-    // The accounts the call credits or pays, and the calldata to compare with
-    // recipients.deny: the call itself, or each call a multicall wraps
-    // (1.14.20). Read only under a policy, where they are checked; without
-    // one nothing changes.
-    const credits: NonNullable<DescribedSend['credits']> = [];
-    const scan: string[] = [];
-    if (POLICY.path && !isSolanaChain(chainId) && !isWrapped) {
-      const wrapped = multicallCalls(data, to);
-      scan.push(data, ...(wrapped ?? []));
-      for (const call of wrapped ?? [data]) {
-        credits.push(...accountsNamedBy(call, to));
-      }
-    } else if (!POLICY.path && !isSolanaChain(chainId) && !unlimitedApprovalsAllowed()) {
-      // Without a policy a batch is read for one thing only: the unlimited
-      // grant that is refused by default when sent on its own (1.14.23).
-      const grant = unlimitedGrantInMulticall(data, to, chainId);
-      if (grant) return grant;
-    }
-    return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(scan.length ? { scan } : {}) };
-  }
+  if (data && data !== '0x') return describeUnpriced(data, to, value, chainId);
   return { kind: 'native', to, asset: '', raw: value, decimals: nativeDecimals(chainId) };
+}
+
+/**
+ * A call the table does not price: a shape it does not know, or an operator
+ * grant being taken away (1.14.24). Under a policy it is refused unless the
+ * operator listed the contract (assertSendTarget, 1.14.11); the chain's
+ * wrapped-native deposit and withdraw are known shapes, since wrap_eth and
+ * unwrap_eth build them.
+ */
+function describeUnpriced(data: string, to: string, value: string, chainId: number): DescribedSend {
+  const selector = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(0, 10).toLowerCase() : data.slice(0, 10);
+  const isWrapped = to.toLowerCase() === wrappedNativeAddress(chainId) && WRAPPED_NATIVE_SELECTORS.has(selector.slice(2));
+  // The accounts the call credits or pays, and the calldata to compare with
+  // recipients.deny: the call itself, or each call a multicall wraps
+  // (1.14.20). Read only under a policy, where they are checked; without
+  // one nothing changes.
+  const credits: NonNullable<DescribedSend['credits']> = [];
+  const scan: string[] = [];
+  if (POLICY.path && !isSolanaChain(chainId) && !isWrapped) {
+    const wrapped = multicallCalls(data, to);
+    scan.push(data, ...(wrapped ?? []));
+    for (const call of wrapped ?? [data]) {
+      credits.push(...accountsNamedBy(call, to));
+    }
+  } else if (!POLICY.path && !isSolanaChain(chainId) && !unlimitedApprovalsAllowed()) {
+    // Without a policy a batch is read for one thing only: the unlimited
+    // grant that is refused by default when sent on its own (1.14.23).
+    const grant = unlimitedGrantInMulticall(data, to, chainId);
+    if (grant) return grant;
+  }
+  return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(scan.length ? { scan } : {}) };
 }
 
 /** The ledger method a decoded send is recorded under, unless the caller named one. */
@@ -1952,7 +1962,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.23',
+    version: '1.14.24',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()

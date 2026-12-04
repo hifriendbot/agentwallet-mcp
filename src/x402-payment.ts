@@ -367,9 +367,9 @@ export function deriveX402Payment(
   assertDeclaredDecimals(accept.requiredDecimals, trustedDecimals);
 
   const rawAmount = accept.maxAmountRequired;
-  if (!/^\d+$/.test(rawAmount)) {
+  if (!/^\d{1,78}$/.test(rawAmount)) {
     throw new Error(
-      `x402 auto-pay: invalid maxAmountRequired "${rawAmount}" (expected an integer base-unit amount).`
+      `x402 auto-pay: invalid maxAmountRequired "${String(rawAmount).slice(0, 80)}" (expected an integer base-unit amount).`
     );
   }
 
@@ -417,9 +417,9 @@ export function isWithinCap(
   trustedDecimals: number,
   capHuman: string
 ): boolean {
-  if (!/^\d+$/.test(rawAmountRequired)) {
+  if (!/^\d{1,78}$/.test(rawAmountRequired)) {
     throw new Error(
-      `Invalid maxAmountRequired "${rawAmountRequired}" (expected an integer base-unit amount).`
+      `Invalid maxAmountRequired "${String(rawAmountRequired).slice(0, 80)}" (expected an integer base-unit amount).`
     );
   }
   const capRaw = toBaseUnits(capHuman, trustedDecimals);

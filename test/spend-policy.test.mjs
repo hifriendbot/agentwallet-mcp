@@ -1167,7 +1167,13 @@ const postsAfterBudget = nftPosts.length;
 const nftDenied = await callTools([nftSend(erc1155Transfer(TEST_ADDRESS, OTHER, 1, 5))], openEnv, { waitMs: 8000 });
 const postsAfterDenied = nftPosts.length;
 const nftAllowed = await callTools([nftSend(erc1155Transfer(TEST_ADDRESS, DEAD, 1, 5))], openEnv, { waitMs: 8000 });
-const nftRevoke = await callTools([nftSend(setApprovalForAll(OPERATOR, false))], openEnv, { waitMs: 8000 });
+const postsBeforeUnlistedRevoke = nftPosts.length;
+const nftRevokeUnlisted = await callTools([nftSend(setApprovalForAll(OPERATOR, false))], openEnv, { waitMs: 8000 });
+const postsAfterUnlistedRevoke = nftPosts.length;
+const listedPolicy = join(dir, 'nft-listed-policy.json');
+writeFileSync(listedPolicy, JSON.stringify({ version: 1, budget: { daily: '1' }, unpriced_spends: 'allow', recipients: { deny: [OTHER] }, contracts: { allow: [`8453:${COLLECTION}`] } }));
+const listedLedger = join(dir, 'nft-listed-ledger.jsonl');
+const nftRevoke = await callTools([nftSend(setApprovalForAll(OPERATOR, false))], { ...nftBase, AGENTWALLET_POLICY: listedPolicy, AGENTWALLET_LEDGER: listedLedger }, { waitMs: 8000 });
 const nftReport = await callTools([{ name: 'list_payments', arguments: { limit: 10 } }], openEnv, { waitMs: 7000 });
 const nftTruncated = await callTools([nftSend('0xf242432a' + pad32(TEST_ADDRESS) + pad32(DEAD) + word(1))], openEnv, { waitMs: 8000 });
 const postsBeforeNoPolicy = nftPosts.length;
@@ -1216,9 +1222,14 @@ check('an allowed ERC-1155 transfer reaches the custodian once and sits on the l
   assert.equal(line.method, 'transfer');
   assert.equal(line.outcome, 'broadcast');
 });
-check('setApprovalForAll(operator, false) takes a grant away and moves nothing: it goes out and reserves nothing', () => {
+check('setApprovalForAll(operator, false) takes a grant away: at a listed collection it goes out and reserves nothing', () => {
   assert.match(rawText(first(nftRevoke)), /tx_hash/);
+  assert.equal(existsSync(listedLedger) ? readFileSync(listedLedger, 'utf8').trim() : '', '');
   assert.equal(textOf(first(nftReport)).payments.length, 1, JSON.stringify(textOf(first(nftReport)).payments));
+});
+check('setApprovalForAll(operator, false) at a collection the policy does not list is a call the policy cannot price and is refused (1.14.24)', () => {
+  assert.match(rawText(first(nftRevokeUnlisted)), /is not a shape the policy can price/);
+  assert.equal(postsAfterUnlistedRevoke, postsBeforeUnlistedRevoke, JSON.stringify(nftPosts));
 });
 check('truncated ERC-1155 calldata is refused, not reclassified as a plain contract call', () => {
   assert.match(rawText(first(nftTruncated)), /is truncated/);
@@ -1291,7 +1302,13 @@ const postsBeforeGrant = permitPosts.length;
 const pGrant = await callTools([permitSend(permit2612(TEST_ADDRESS, DEAD, 500000))], permitEnv, { waitMs: 8000 });
 const pOverBudget = await callTools([permitSend(permit2612(TEST_ADDRESS, DEAD, 600000))], permitEnv, { waitMs: 8000 });
 const pDaiGrant = await callTools([permitSend(daiPermit(TEST_ADDRESS, DEAD, true))], permitEnv, { waitMs: 8000 });
-const pDaiRevoke = await callTools([permitSend(daiPermit(TEST_ADDRESS, DEAD, false))], permitEnv, { waitMs: 8000 });
+const postsBeforeDaiRevoke = permitPosts.length;
+const pDaiRevokeUnlisted = await callTools([permitSend(daiPermit(TEST_ADDRESS, DEAD, false))], permitEnv, { waitMs: 8000 });
+const postsAfterUnlistedDaiRevoke = permitPosts.length;
+const permitListedPolicy = join(dir, 'permit-listed-policy.json');
+writeFileSync(permitListedPolicy, JSON.stringify({ version: 1, budget: { daily: '1' }, recipients: { deny: [OTHER] }, contracts: { allow: [`8453:${USDC_BASE}`] } }));
+const permitListedLedger = join(dir, 'permit-listed-ledger.jsonl');
+const pDaiRevoke = await callTools([permitSend(daiPermit(TEST_ADDRESS, DEAD, false))], { ...permitBase, AGENTWALLET_POLICY: permitListedPolicy, AGENTWALLET_LEDGER: permitListedLedger }, { waitMs: 8000 });
 const pP2Unlimited = await callTools([permitSend(permit2Permit(TEST_ADDRESS, USDC_BASE, UINT160_MAX, DEAD), PERMIT2)], permitEnv, { waitMs: 8000 });
 const pP2Grant = await callTools([permitSend(permit2Permit(TEST_ADDRESS, USDC_BASE, 250000, DEAD), PERMIT2)], permitEnv, { waitMs: 8000 });
 const pP2Batch = await callTools([permitSend(permit2Batch(TEST_ADDRESS), PERMIT2)], permitEnv, { waitMs: 8000 });
@@ -1340,9 +1357,14 @@ check('the next permit is counted against what the first one reserved: 0.6 after
 check('a DAI permit with allowed=true is an unbounded grant and is refused under a policy', () => {
   assert.match(rawText(first(pDaiGrant)), /unlimited approval of .* cannot be counted against any budget/);
 });
-check('a DAI permit with allowed=false takes a grant away: it goes out and reserves nothing', () => {
+check('a DAI permit with allowed=false takes a grant away: at a listed token it goes out and reserves nothing', () => {
   assert.match(rawText(first(pDaiRevoke)), /tx_hash/);
   assert.ok(permitPosts.find((p) => String(p.body.data).startsWith('0x8fcbaf0c')), JSON.stringify(permitPosts));
+  assert.equal(existsSync(permitListedLedger) ? readFileSync(permitListedLedger, 'utf8').trim() : '', '');
+});
+check('a DAI permit with allowed=false at a contract the policy does not list is a call the policy cannot price and is refused (1.14.24)', () => {
+  assert.match(rawText(first(pDaiRevokeUnlisted)), /is not a shape the policy can price/);
+  assert.equal(postsAfterUnlistedDaiRevoke, postsBeforeDaiRevoke, JSON.stringify(permitPosts));
 });
 check('a Permit2.permit for the uint160 maximum is refused as unlimited; a bounded one is reserved with the token from the calldata and the spender as recipient', () => {
   assert.match(rawText(first(pP2Unlimited)), /unlimited approval of USDC .* cannot be counted against any budget/);
@@ -1484,17 +1506,24 @@ const mtEnv = b10Policy('multi', { version: 1, budget: { daily: '1' }, recipient
 const mtOpenEnv = b10Policy('multi-open', { version: 1, budget: { daily: '1' }, unpriced_spends: 'allow', recipients: { deny: [OTHER] } });
 const mGrant = await b10One(b10Send(setOperator(DEAD, true), MULTI), mtEnv);
 const sendsBeforeRevoke = sendsTo('/wallets/1/send').length;
-const mRevoke = await b10One(b10Send(setOperator(DEAD, false), MULTI), mtEnv);
+const mRevokeUnlisted = await b10One(b10Send(setOperator(DEAD, false), MULTI), mtEnv);
+const sendsAfterUnlistedRevoke = sendsTo('/wallets/1/send').length;
+const mtListedEnv = b10Policy('multi-listed', { version: 1, budget: { daily: '1' }, recipients: { deny: [OTHER] }, contracts: { allow: [`8453:${MULTI}`] } });
+const mRevoke = await b10One(b10Send(setOperator(DEAD, false), MULTI), mtListedEnv);
 const sendsAfterRevoke = sendsTo('/wallets/1/send').length;
 const mApprove = await b10One(b10Send(approve6909(DEAD, 1, 5), MULTI), mtEnv);
 const mDenied = await b10One(b10Send(transfer6909(OTHER, 1, 5), MULTI), mtOpenEnv);
 const sendsBeforeOpen = sendsTo('/wallets/1/send').length;
 const mOpen = await b10One(b10Send(transfer6909(DEAD, 1, 5), MULTI), mtOpenEnv);
 const mReport = await b10One({ name: 'list_payments', arguments: { limit: 10 } }, mtOpenEnv, 7000);
-check('EIP-6909 setOperator(x, true) is an unbounded approval and is refused under a policy; setOperator(x, false) goes out reserving nothing', () => {
+check('EIP-6909 setOperator(x, true) is an unbounded approval and is refused under a policy; setOperator(x, false) goes out reserving nothing at a listed contract', () => {
   assert.match(rawText(first(mGrant)), /unlimited approval of .* cannot be counted against any budget/);
   assert.match(rawText(first(mRevoke)), /tx_hash/);
   assert.equal(sendsAfterRevoke, sendsBeforeRevoke + 1);
+});
+check('setOperator(x, false) at a contract the policy does not list is a call the policy cannot price and is refused (1.14.24)', () => {
+  assert.match(rawText(first(mRevokeUnlisted)), /is not a shape the policy can price/);
+  assert.equal(sendsAfterUnlistedRevoke, sendsBeforeRevoke);
 });
 check('an EIP-6909 per-id approve is an unpriced approval: refused under a dollar budget', () => {
   assert.match(rawText(first(mApprove)), /not a registry stablecoin, so the dollar budget cannot count it/);
