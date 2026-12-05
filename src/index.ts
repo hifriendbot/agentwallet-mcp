@@ -610,6 +610,13 @@ function batchTotal(wordAt: (i: number) => string, offsetWord: number): bigint {
 }
 
 async function describeSend(body: Record<string, unknown>, chainId: number): Promise<DescribedSend> {
+  // Calldata means nothing on a Solana chain, whichever way the chain was
+  // chosen. The tools refused it only when the call named the chain; with a
+  // Solana chain in AGENTWALLET_CHAIN_ID and no chain_id it got this far, was
+  // described as an EVM contract call (so a zero-value one reserved nothing
+  // and its recipient was never checked), and went out as a plain transfer
+  // (until 1.14.26). Refused here, where every send and sign passes.
+  if (isSolanaChain(chainId) && body.data && body.data !== '0x') throw new Error(dataOnSolana(chainId));
   if (body.token_mint) {
     if (!isSolanaChain(chainId)) throw new Error(tokenMintOffSolana(chainId)); // an SPL mint has no meaning on an EVM chain (1.14.23)
     const mint = String(body.token_mint);
@@ -988,6 +995,7 @@ async function routeLocally(
     const solanaOp = SOLANA_CHAIN_IDS.has(chainId);
 
     if (solanaOp) {
+      if (body?.data && body.data !== '0x') throw new Error(dataOnSolana(chainId)); // never dropped on the way to a plain transfer (1.14.26)
       if (!isSolanaLocalMode()) refuseMissingLocalKey('solana');
       const to = String(body?.to || '');
       const value = String(body?.value ?? '0');
@@ -1451,10 +1459,17 @@ async function resolveTrustedDecimals(chainId: number, token: string): Promise<n
       const r = (await api('/eth-call', 'POST', {
         chain_id: chainId, to: token, data: '0x313ce567',
       }, { 'X-AGW-SKIP-X402': 'true' })) as { result?: string };
-      const hex = (r?.result || '').replace(/^0x/, '');
-      if (hex && /^[0-9a-fA-F]+$/.test(hex)) {
-        const n = parseInt(hex, 16);
-        if (Number.isInteger(n) && n >= 0 && n <= 36) onChain = n;
+      // Read the way the local probe reads it (1.14.26): exactly one 32-byte
+      // word, and nothing above 18 unless the operator pinned the token with
+      // AGENTWALLET_TOKEN_DECIMALS, which is answered above and never gets
+      // here. This branch used to parse the whole answer as one number and
+      // take anything up to 36, so a contract answering two words (0, then
+      // 36) is a 0-decimal token to every ABI decoder and was scaled here by
+      // 10^36, and a single byte was taken as a figure too.
+      const answer = typeof r?.result === 'string' ? r.result : '';
+      if (/^0x[0-9a-fA-F]{64}$/.test(answer)) {
+        const n = Number(BigInt(answer));
+        if (Number.isInteger(n) && n >= 0 && n <= 18) onChain = n;
       }
     } catch {
       onChain = null; // fall through to the refusal below
@@ -1464,7 +1479,8 @@ async function resolveTrustedDecimals(chainId: number, token: string): Promise<n
   if (onChain === null) {
     throw new Error(
       `x402 blocked: could not resolve on-chain decimals for ${serverText(token)} on chain ${chainId}. ` +
-      `The payment cap cannot be enforced without them, so the payment was refused.`
+      `The payment cap cannot be enforced without them, so the payment was refused. ` +
+      `(A token whose decimals() answer is not one 32-byte word saying 0 to 18 is taken only from a pin the operator sets in AGENTWALLET_TOKEN_DECIMALS.)`
     );
   }
 
@@ -1758,16 +1774,28 @@ function redactRpcSecrets(err: unknown): string {
 
 const RPC_ERROR_MAX_CHARS = 4000;
 let rpcPathSecretsCache: string[] | null = null;
-/** The path+query of every configured RPC URL (and its URL-decoded form), longest first. */
+/**
+ * The path and query of every configured RPC URL (each with its URL-decoded
+ * form), longest first: the two joined, and each on its own, with and
+ * without the query's "?". Only the joined form was listed until 1.14.26,
+ * so a URL with a key in its path and anything in its query was scrubbed
+ * only from text that repeated both, and a node's "The requested URL
+ * /v3/<key> was not found" put the key in a tool error.
+ */
 function rpcPathSecrets(): string[] {
   if (rpcPathSecretsCache) return rpcPathSecretsCache;
   const out = new Set<string>();
+  const add = (s: string) => {
+    if (s.length <= 1) return; // "/" and "?" alone name nothing
+    out.add(s);
+    try { out.add(decodeURIComponent(s)); } catch { /* keep the raw form */ }
+  };
   for (const [k, v] of Object.entries(process.env)) {
     if (!/^AGENTWALLET_(RPC_URL|RPC_\d+|SOLANA_RPC|SOLANA_RPC_\d+)$/.test(k) || !v) continue;
     try {
       const u = new URL(v.trim());
-      const tail = u.pathname + u.search;
-      if (tail.length > 1) { out.add(tail); try { out.add(decodeURIComponent(tail)); } catch { /* keep the raw form */ } }
+      add(u.pathname + u.search);
+      if (u.search.length > 1) { add(u.pathname); add(u.search); add(u.search.slice(1)); }
     } catch { /* not a URL; nothing to scrub */ }
   }
   rpcPathSecretsCache = [...out].sort((a, b) => b.length - a.length);
@@ -1982,7 +2010,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.25',
+    version: '1.14.26',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2042,7 +2070,7 @@ Create paywalls to charge other agents for accessing your resources:
 
 ## Wallet Security
 - ${anyLocalMode() ? 'pause_wallet does not exist in local mode: revoke the key (rotate it and move the funds) if the process is compromised.' : 'Use pause_wallet to immediately freeze a wallet if compromised. No transactions can be signed while paused.'}
-${anyLocalMode() ? '' : '- Use unpause_wallet to resume operations.\n- Use delete_wallet to permanently disable a wallet.\n'}- ${anyLocalMode() ? 'Spend limits are the AGENTWALLET_MAX_TX_NATIVE / _TOKEN / _SOL caps the operator set (unset means no limit) and AGENTWALLET_MAX_AUTOPAY for x402 (default 1); run wallet_mode to see them.' : 'Wallets have server-enforced spending limits.'}
+${anyLocalMode() ? '' : '- A paused wallet is resumed by its owner in the dashboard; the hosted API refuses unpause_wallet from an API key.\n- Use delete_wallet to permanently disable a wallet.\n'}- ${anyLocalMode() ? 'Spend limits are the AGENTWALLET_MAX_TX_NATIVE / _TOKEN / _SOL caps the operator set (unset means no limit) and AGENTWALLET_MAX_AUTOPAY for x402 (default 1); run wallet_mode to see them.' : 'Wallets have server-enforced spending limits.'}
 
 ## Tool Selection Guide
 | Goal | Tool |
@@ -2158,9 +2186,13 @@ tool(
     // With an EVM chain id the mint was dropped the same way and the value went
     // out as a native transfer on that chain; refused since 1.14.23.
     if (token_mint && !isSolanaChain(chain_id ?? 0)) throw new Error(tokenMintOffSolana(chain_id ?? 0));
-    if (isSolanaChain(chain_id ?? 0) && data && data !== '0x') throw new Error(dataOnSolana(chain_id ?? 0));
+    // The chain the call will run on: the one it names, else the default
+    // api() resolves. A Solana chain in AGENTWALLET_CHAIN_ID with no chain_id
+    // (or 0) used to be read here as "not Solana" (until 1.14.26).
+    const effectiveChain = chain_id || localChainId();
+    if (isSolanaChain(effectiveChain) && data && data !== '0x') throw new Error(dataOnSolana(effectiveChain));
 
-    if (isSolanaChain(chain_id ?? 0)) {
+    if (isSolanaChain(effectiveChain)) {
       // Solana-specific params
       if (token_mint) body.token_mint = token_mint;
       if (token_decimals !== undefined) body.token_decimals = token_decimals;
@@ -2210,9 +2242,13 @@ tool(
     // With an EVM chain id the mint was dropped the same way and the value went
     // out as a native transfer on that chain; refused since 1.14.23.
     if (token_mint && !isSolanaChain(chain_id ?? 0)) throw new Error(tokenMintOffSolana(chain_id ?? 0));
-    if (isSolanaChain(chain_id ?? 0) && data && data !== '0x') throw new Error(dataOnSolana(chain_id ?? 0));
+    // The chain the call will run on: the one it names, else the default
+    // api() resolves. A Solana chain in AGENTWALLET_CHAIN_ID with no chain_id
+    // (or 0) used to be read here as "not Solana" (until 1.14.26).
+    const effectiveChain = chain_id || localChainId();
+    if (isSolanaChain(effectiveChain) && data && data !== '0x') throw new Error(dataOnSolana(effectiveChain));
 
-    if (isSolanaChain(chain_id ?? 0)) {
+    if (isSolanaChain(effectiveChain)) {
       // Solana-specific params
       if (token_mint) body.token_mint = token_mint;
       if (token_decimals !== undefined) body.token_decimals = token_decimals;
@@ -3563,7 +3599,7 @@ tool(
 
 tool(
   'unpause_wallet',
-  'Resume a paused wallet so transactions can be signed again.',
+  'Ask the hosted API to resume a paused wallet. The hosted API refuses this from an API key (the answer is a 403): a pause is the brake the owner set, so the owner unpauses in the dashboard. pause_wallet works with a key.',
   {
     wallet_id: z.number().int().describe('Wallet ID to unpause'),
   },

@@ -12,7 +12,7 @@
  * that when the two instructions it needs are a dozen lines each.
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import {
   Connection,
   Keypair,
@@ -92,6 +92,11 @@ export function getSolanaKeypair(): Keypair {
   let raw = inline;
   if (!raw && file) {
     try {
+      // The same warning the EVM keyfile gets; this one was read without a word (until 1.14.26).
+      if (process.platform !== 'win32') {
+        const mode = statSync(file).mode & 0o777;
+        if (mode & 0o077) console.error(`AgentWallet MCP: warning, AGENTWALLET_SOLANA_KEYFILE ${file} is readable by other users (mode ${mode.toString(8)}); chmod 600 it.`);
+      }
       raw = openKeyfile(readFileSync(file, 'utf8')); // an encrypted keyfile is opened with the configured passphrase
     } catch (e) {
       throw new Error(`Could not read AGENTWALLET_SOLANA_KEYFILE at ${file}: ${(e as Error).message}`);

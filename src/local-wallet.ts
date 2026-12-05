@@ -792,13 +792,32 @@ export async function localSend(
   // allowanceHolds) is given back when the send fails with nothing broadcast.
   const hold = {};
   const stage = { broadcast: false };
+  // One send at a time per chain (1.14.26). The token cap judges an allowance
+  // increase on what the sends before it leave, which holds only if they are
+  // mined in the order they were judged. The nonce is taken several awaits
+  // after the cap has run, so a send that waited on the node's gas estimate
+  // could be overtaken by one that brought its own gas figures: an approve
+  // took the lower nonce, the increase judged before it landed on top, and
+  // the two left twice the cap. The queue never rejects, so a send that
+  // fails does not hold up the next.
+  const previous = sendQueues.get(chainId) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((r) => { release = r; });
+  const tail = previous.then(() => mine);
+  sendQueues.set(chainId, tail);
+  await previous;
   try {
     return await localSendGuarded(chainId, to, valueWei, data, fees, hold, stage);
   } catch (e) {
     if (!stage.broadcast) releaseAllowanceHolds(hold);
     throw e;
+  } finally {
+    release();
+    if (sendQueues.get(chainId) === tail) sendQueues.delete(chainId);
   }
 }
+/** The send in progress on each chain, and those waiting behind it (see localSend). */
+const sendQueues = new Map<number, Promise<void>>();
 
 async function localSendGuarded(
   chainId: number,
