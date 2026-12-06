@@ -6,12 +6,12 @@
     "url": "https://github.com/hifriendbot/agentwallet-mcp",
     "source": "github"
   },
-  "version": "1.14.26",
+  "version": "1.14.27",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "agentwallet-mcp",
-      "version": "1.14.26",
+      "version": "1.14.27",
       "transport": {
         "type": "stdio"
       },
@@ -46,7 +46,7 @@
         },
         {
           "name": "AGENTWALLET_DASHBOARD_URL",
-          "description": "Hosted mode: dashboard link shown in tool text",
+          "description": "Hosted mode: dashboard link shown in tool text (https, or http on localhost; no credentials)",
           "isRequired": false,
           "format": "string",
           "isSecret": false

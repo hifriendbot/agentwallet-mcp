@@ -319,7 +319,7 @@ export class Ledger {
     // Fire and forget: a webhook must never delay or fail a signature.
     fetch(w.url, { method: 'POST', headers, body, redirect: 'manual', signal: AbortSignal.timeout(10_000) })
       .then(r => { if (!(r.status >= 200 && r.status < 300)) console.error(`[agentwallet] webhook answered HTTP ${r.status} for ledger seq ${entry.seq}`); })
-      .catch(e => console.error(`[agentwallet] webhook failed for ledger seq ${entry.seq}: ${(e as Error).message.split('\n')[0]}`));
+      .catch(e => console.error(`[agentwallet] webhook failed for ledger seq ${entry.seq}: ${(e as Error).message.split('\n')[0].replace(/:\/\/[^\s\/?#"'<>]*@/g, '://…@')}`));
   }
 
   /** Spends not voided, newest last. */

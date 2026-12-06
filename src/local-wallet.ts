@@ -159,7 +159,10 @@ export function resolveRpcUrl(chainId: number): string {
 /** An RPC over plain http to anything but loopback is the hostile-node model in full; refused like the API URL is. */
 function assertRpcScheme(url: string, name: string): string {
   let u: URL;
-  try { u = new URL(url); } catch { throw new Error(`${name} is not a URL: "${url}".`); }
+  // The value is not printed: an RPC URL carries the provider key, and this
+  // error is a tool result (1.14.27; a value with its scheme forgotten was
+  // quoted whole).
+  try { u = new URL(url); } catch { throw new Error(`${name} is not a URL. Set it to a full URL that starts with https:// (the value is not shown because it may hold a provider key).`); }
   const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
   if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) {
     throw new Error(`${name} must be https (got ${u.protocol}//${u.host}); plain http is allowed only for localhost.`);

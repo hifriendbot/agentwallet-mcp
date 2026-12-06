@@ -24,7 +24,7 @@ z.config({
     return undefined;
   },
 });
-import { assertPublicUrl, safeFetch, finalUrlOf } from './ssrf-guard.js';
+import { assertPublicUrl, safeFetch, finalUrlOf, stripUrlUserinfo } from './ssrf-guard.js';
 import {
   deriveX402Payment,
   isWithinCap,
@@ -122,6 +122,10 @@ try {
     try { u = new URL(webhookUrl); } catch { throw new Error(`AGENTWALLET_WEBHOOK_URL is not a URL.`); }
     const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
     if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) throw new Error('AGENTWALLET_WEBHOOK_URL must be https (plain http only on localhost).');
+    // fetch refuses a URL with credentials and quotes the whole URL in its
+    // refusal, so such a webhook delivered nothing and wrote its password
+    // to stderr on every ledger line (until 1.14.27).
+    if (u.username || u.password) throw new Error('AGENTWALLET_WEBHOOK_URL must not carry credentials (user:password@host): such a URL cannot be fetched. Sign the lines with AGENTWALLET_WEBHOOK_SECRET.');
   }
   LEDGER = new Ledger(POLICY.ledgerPath, webhookUrl ? { url: webhookUrl, secret: (process.env.AGENTWALLET_WEBHOOK_SECRET || '').trim() } : null);
   if (LEDGER.integrity) console.error(`AgentWallet MCP: WARNING, the ledger at ${POLICY.ledgerPath} is not intact (${LEDGER.integrity}). Every spend is refused until it is looked at.`);
@@ -895,7 +899,7 @@ const DASHBOARD_URL = (process.env.AGENTWALLET_DASHBOARD_URL || 'https://hifrien
 // sent the credentials in plaintext (2026-10-04 round 4).
 {
   let u: URL;
-  try { u = new URL(API_BASE); } catch { throw new Error(`AGENTWALLET_API_URL is not a URL: "${API_BASE}".`); }
+  try { u = new URL(API_BASE); } catch { throw new Error('AGENTWALLET_API_URL is not a URL. Set it to a full URL that starts with https://.'); }
   const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
   if (u.username || u.password) throw new Error('AGENTWALLET_API_URL must not carry credentials; use AGENTWALLET_USER and AGENTWALLET_PASS.');
   if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loopback)) {
@@ -904,6 +908,16 @@ const DASHBOARD_URL = (process.env.AGENTWALLET_DASHBOARD_URL || 'https://hifrien
   if (API_USER.includes(':')) throw new Error('AGENTWALLET_USER must not contain ":" (the Basic auth separator).');
   if ((API_USER === '') !== (API_PASS === '')) console.error('AgentWallet MCP: warning, only one of AGENTWALLET_USER / AGENTWALLET_PASS is set; hosted calls will carry no credentials.');
   if (X402_WALLET_ID && !/^\d+$/.test(X402_WALLET_ID)) throw new Error(`AGENTWALLET_WALLET_ID must be a wallet id (digits only), got "${X402_WALLET_ID}".`);
+  // The dashboard URL is where export_wallet_key tells a person to sign in,
+  // so it is held to the rule the API URL is held to (1.14.27; it was
+  // printed as written, whatever it was).
+  let d: URL;
+  try { d = new URL(DASHBOARD_URL); } catch { throw new Error('AGENTWALLET_DASHBOARD_URL is not a URL. Set it to a full URL that starts with https://.'); }
+  const dLoopback = d.hostname === 'localhost' || d.hostname === '127.0.0.1' || d.hostname === '[::1]';
+  if (d.username || d.password) throw new Error('AGENTWALLET_DASHBOARD_URL must not carry credentials.');
+  if (d.protocol !== 'https:' && !(d.protocol === 'http:' && dLoopback)) {
+    throw new Error(`AGENTWALLET_DASHBOARD_URL must be https (got ${d.protocol}//${d.host}); plain http is allowed only for localhost.`);
+  }
 }
 
 // ─── API Helper ─────────────────────────────────────────────────
@@ -1666,6 +1680,9 @@ function boundedError(e: unknown): Error {
   // 401 put "URL: https://host/v3/<key>" in the tool error (reported
   // privately 2026-12-02, 1.14.22).
   for (const secret of rpcPathSecrets()) if (m.includes(secret)) m = m.split(secret).join('/…');
+  // The user and password of any URL in the text go too: fetch refuses a URL
+  // with credentials by quoting it whole (1.14.27).
+  m = stripUrlUserinfo(m);
   return new Error(m.length > ERROR_MAX_CHARS ? m.slice(0, ERROR_MAX_CHARS) + ' … [error text truncated by agentwallet-mcp]' : m);
 }
 
@@ -1747,7 +1764,7 @@ function redactUrl(u: string): string {
   try {
     const p = new URL(u);
     return p.pathname !== '/' || p.search ? `${p.origin}/…` : p.origin;
-  } catch { return u; }
+  } catch { return '[text that is not a URL, not shown]'; } // it was returned as written until 1.14.27
 }
 const API_MAX_RESPONSE_CHARS = 8 * 1024 * 1024;
 const API_TIMEOUT_MS = 60_000; // a hosted hop that hangs must not hold a signing gate open
@@ -1796,7 +1813,15 @@ function rpcPathSecrets(): string[] {
       const u = new URL(v.trim());
       add(u.pathname + u.search);
       if (u.search.length > 1) { add(u.pathname); add(u.search); add(u.search.slice(1)); }
-    } catch { /* not a URL; nothing to scrub */ }
+    } catch {
+      // Not a URL (the scheme forgotten, a bracket left open). The whole value
+      // and everything from its first path slash are scrubbed as text
+      // (1.14.27; such a value was skipped).
+      const raw = v.trim();
+      add(raw);
+      const afterScheme = raw.includes('://') ? raw.slice(raw.indexOf('://') + 3) : raw;
+      if (afterScheme.includes('/')) add(afterScheme.slice(afterScheme.indexOf('/')));
+    }
   }
   rpcPathSecretsCache = [...out].sort((a, b) => b.length - a.length);
   return rpcPathSecretsCache;
@@ -1859,7 +1884,7 @@ function validateGuardEnv(): void {
     let u: URL | null = null;
     try { u = new URL(o); } catch { u = null; }
     if (!u || u.protocol !== 'https:' || u.origin !== o.replace(/\/+$/, '')) {
-      throw new Error(`AGENTWALLET_LEGACY_PAYWALL_ORIGINS entry "${o}" is not an https origin (scheme and host only, like https://shop.example).`);
+      throw new Error(`AGENTWALLET_LEGACY_PAYWALL_ORIGINS entry ${o.includes('@') ? '(not shown: it carries credentials)' : `"${o}"`} is not an https origin (scheme and host only, like https://shop.example).`);
     }
   }
   // Two sources for one key family is ambiguous; refuse rather than pick one silently.
@@ -2010,7 +2035,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.26',
+    version: '1.14.27',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -4130,13 +4155,15 @@ tool(
     };
 
     if (isLocalMode()) {
-      let rpc = 'default public endpoint';
+      // A setting that cannot be used is reported as that, with the reason and
+      // never the value (1.14.27; it read "default public endpoint").
+      let rpc: string;
       try {
-        rpc = resolveRpcUrl(parseInt(process.env.AGENTWALLET_CHAIN_ID || '8453', 10));
-      } catch { /* chain has no default; not worth failing the report over */ }
+        rpc = redactUrl(resolveRpcUrl(parseInt(process.env.AGENTWALLET_CHAIN_ID || '8453', 10)));
+      } catch (e) { rpc = 'not usable: ' + boundedError(e).message; }
       report.evm = {
         address: getLocalAddress(),
-        rpc_endpoint: redactUrl(rpc),
+        rpc_endpoint: rpc,
         per_tx_cap_native: (process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim() || 'not set',
         per_tx_fee_cap_native: (process.env.AGENTWALLET_MAX_FEE_NATIVE || '').trim() || '0.01 (default)',
       };
@@ -4145,11 +4172,11 @@ tool(
     }
 
     if (isSolanaLocalMode()) {
-      let rpc = 'default public endpoint';
-      try { rpc = resolveSolanaRpc(900); } catch { /* fall through to the default label */ }
+      let rpc: string;
+      try { rpc = redactUrl(resolveSolanaRpc(900)); } catch (e) { rpc = 'not usable: ' + boundedError(e).message; }
       report.solana = {
         address: getSolanaAddress(),
-        rpc_endpoint: redactUrl(rpc),
+        rpc_endpoint: rpc,
         per_tx_cap_sol: (process.env.AGENTWALLET_MAX_TX_SOL || '').trim() || 'not set',
         per_tx_cap_token: (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim() || 'not set (SPL transfers are uncapped; AGENTWALLET_MAX_TX_SOL does not cover them)',
       };

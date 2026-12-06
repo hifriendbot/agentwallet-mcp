@@ -169,6 +169,17 @@ export type ValidatedAddress = { address: string; family: 4 | 6 };
  *
  * Throws unless the URL is https and every address it denotes is public.
  */
+const CREDENTIALS_IN_URL = 'A URL with credentials in it (user:password@host) is not supported. Nothing was sent to it.';
+
+/**
+ * Text with the user and password of every URL in it replaced
+ * ("https://user:pass@host/x" reads "https://…@host/x"). The pattern starts
+ * at the literal "://", so it is linear on text of any shape.
+ */
+export function stripUrlUserinfo(text: string): string {
+  return text.replace(/:\/\/[^\s\/?#"'<>]*@/g, '://…@');
+}
+
 export async function resolvePublicUrl(url: string): Promise<{ target: URL; addresses: ValidatedAddress[] }> {
   let u: URL;
   try {
@@ -180,6 +191,10 @@ export async function resolvePublicUrl(url: string): Promise<{ target: URL; addr
   if (u.protocol !== 'https:') {
     throw new Error('Only HTTPS URLs are supported for x402 payments.');
   }
+  // fetch refuses such a URL and quotes it whole, password included, in the
+  // refusal. It is refused here with fixed text, on the first URL and on
+  // every redirect target (1.14.27).
+  if (u.username || u.password) throw new Error(CREDENTIALS_IN_URL);
 
   const hostRaw = u.hostname.toLowerCase();
   const bare = hostRaw.startsWith('[') && hostRaw.endsWith(']') ? hostRaw.slice(1, -1) : hostRaw;
@@ -472,6 +487,7 @@ export async function safeFetch(url: string, options: RequestInit = {}, maxHops 
     if (!isRedirect) return out;
 
     const next = new URL(out.headers.get('location') as string, current).toString();
+    if (/^[a-z][a-z0-9+.-]*:\/\/[^\/?#]*@/i.test(next)) throw new Error(CREDENTIALS_IN_URL); // before the caller's own check sees the target
     if (onRedirect) await onRedirect(next, current);
     // A redirected request must not replay the body or method blindly, and it
     // must not replay the caller's credentials to a different origin at all.
