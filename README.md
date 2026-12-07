@@ -256,7 +256,7 @@ pay_x402(
 
 **Schemes.** `exact` (EIP-3009, gasless for the payer) is preferred and works on every EVM chain AgentWallet knows. `upto` (a Permit2 maximum the seller settles at actual usage) is signed as a `PermitWitnessTransferFrom` bound to the endpoint's facilitator; it needs a one-time `approve_permit2` per token (or `AGENTWALLET_PERMIT2_AUTO_APPROVE=1`, which approves exactly the payment's maximum; under a spend policy that approval is sent under the payment's own reservation, made before the approval is broadcast, so the pair is one ledger line and nothing is broadcast for a payment the budget refuses, since 1.14.17). An `upto` option without `extra.facilitatorAddress` is refused, never approximated with an upfront transfer. Native-asset and Solana requests, and AgentWallet's own paywalls, are paid by an on-chain transfer proved by transaction hash, which is what those servers verify.
 
-**Approvals above the cap.** On a hosted wallet, a payment above the cap does not have to fail. With `request_approval` (default on; `AGENTWALLET_APPROVALS=0` turns it off) the wallet owner gets an email with approve and deny links, `pay_x402` returns an `approval_id`, and the agent retries with it once `check_approval` says approved. An approval is bound to one wallet, chain, asset, recipient and maximum, expires in 24 hours, and is consumed by one signature. Local mode has no approval channel: the caps in your environment are the policy, and an `approval_id` passed there is refused.
+**Approvals above the cap.** On a hosted wallet, a payment above the cap does not have to fail. With `request_approval` (default on; `AGENTWALLET_APPROVALS=0` turns it off) the wallet owner gets an email with approve and deny links, `pay_x402` returns an `approval_id`, and the agent retries with it once `check_approval` says approved. An approval is bound to one wallet, chain, asset, recipient and maximum, expires in 24 hours, and is consumed by one signature. Since 1.14.28 it also covers only the URL it was requested for (host and path; the query is not part of it): `pay_x402` refuses an `approval_id` that was requested for another URL, and the agent asks for a new one. Local mode has no approval channel: the caps in your environment are the policy, and an `approval_id` passed there is refused.
 
 **Asset risk.** `check_token_risk` (and every `approve_token` result) reports honeypot, tax, owner-power, verified-source, holder-concentration and liquidity flags from GoPlus Security, with an on-chain fallback. A warning for the caller to weigh, never a block.
 
@@ -413,7 +413,8 @@ Bug bounty program: $50 to $500 for responsible disclosure ([details](https://hi
 
 `pay_x402` validates the target URL before every outbound request and again on
 each redirect hop. IP literals are canonicalized (including IPv4-mapped IPv6
-such as `[::ffff:127.0.0.1]`) and hostnames are resolved, with loopback,
+such as `[::ffff:127.0.0.1]` and, since 1.14.28, ISATAP addresses such as
+`[2600::5efe:7f00:1]`) and hostnames are resolved, with loopback,
 private, link-local, carrier-grade NAT, multicast and cloud-metadata
 destinations refused.
 

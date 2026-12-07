@@ -2035,7 +2035,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.27',
+    version: '1.14.28',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3179,7 +3179,7 @@ tool(
         }
         // Local mode refuses before any lookup: only the hosted signer can consume
         // an approval, so here the same id would lift the cap on every call.
-        const want = { walletId: wallet_id, chainId, asset: tokenAddress, payTo: option.payTo, rawAmount, scheme: option.scheme };
+        const want = { walletId: wallet_id, chainId, asset: tokenAddress, payTo: option.payTo, rawAmount, scheme: option.scheme, url };
         const local = anyLocalMode();
         const a = local ? null : (await api(`/approvals/${encodeURIComponent(approval_id)}`, 'GET', undefined, skip)) as ApprovalRow;
         const refusal = approvalRefusal(approval_id, a, want, local);

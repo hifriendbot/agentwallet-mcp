@@ -436,6 +436,7 @@ export interface ApprovalRow {
   asset?: string;
   pay_to?: string;
   value?: string;
+  url?: string | null; // the resource the request named, as the server stored it; empty when it stored none
   error?: string;
 }
 
@@ -446,6 +447,7 @@ export interface ApprovalWant {
   payTo: string;
   rawAmount: string;
   scheme?: string; // "exact" or "upto": an approval for one must not be spent on the other (round 3)
+  url?: string;    // the URL being paid; an approval requested for another host or path does not cover it (1.14.28)
 }
 
 /** The url stored with an approval request: origin and path only, never userinfo or a query (round 3). */
@@ -504,6 +506,22 @@ function canonicalOrigin(u: URL): string {
   return `${u.protocol}//${host}${u.port ? ':' + u.port : ''}`;
 }
 
+/**
+ * The form two approval URLs are compared in: origin and path as
+ * approvalResourceUrl spells them, without the few characters the server's
+ * URL cleaner drops before it stores one (an escaped line break, and a "^"
+ * on a runtime whose URL parser leaves that character as written), so a
+ * path that holds one of those still matches its own stored copy. null when
+ * the text is not a URL.
+ */
+function approvalUrlKey(url: string): string | null {
+  let s: string;
+  try { s = approvalResourceUrl(url); } catch { return null; }
+  s = s.replace(/[^A-Za-z0-9\-~+_.?#=!&;,/:%@$|*'()[\]\u0080-￿]/g, '');
+  for (let prev = ''; prev !== s;) { prev = s; s = s.replace(/%0[dDaA]/g, ''); }
+  return s;
+}
+
 export function approvalRefusal(
   approvalId: string,
   row: ApprovalRow | null | undefined,
@@ -534,6 +552,21 @@ export function approvalRefusal(
     && BigInt(value) >= BigInt(want.rawAmount);
   if (!covers) {
     return { error: 'Approval does not cover this payment (wallet, asset, recipient, chain, scheme or amount differ).' };
+  }
+  // The owner's email names the host the request was made for, and the row
+  // keeps the URL. Until 1.14.28 neither was compared, so an approval asked
+  // for one URL lifted the cap on any other that named the same recipient
+  // and an amount within the maximum. The query is not part of it (the
+  // request never stored one). A row with no URL (the server stores none
+  // when the path holds an "@" or a backslash, and the email then names no
+  // host) binds what it always did.
+  const stored = typeof row?.url === 'string' ? row.url.trim() : '';
+  if (stored && want.url !== undefined) {
+    const approvedFor = approvalUrlKey(stored);
+    const payingFor = approvalUrlKey(want.url);
+    if (approvedFor === null || payingFor === null || approvedFor !== payingFor) {
+      return { error: `Approval ${approvalId} was requested for another URL (the host or the path differs), so it does not cover this payment. An approval covers the URL it was requested for; ask for a new one for this URL.` };
+    }
   }
   return null;
 }

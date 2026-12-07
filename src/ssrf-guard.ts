@@ -155,6 +155,12 @@ export function isPrivateAddress(ipRaw: string): boolean {
   if (g[0] === 0x2002) return true;                                 // 2002::/16 6to4
   if (g[0] === 0x2001 && g[1] === 0) return true;                   // 2001::/32 Teredo: the client's IPv4 sits, inverted, in the last 32 bits (reported privately 2026-12-01, 1.14.20)
   if (g[0] === 0x2001 && g[1] === 0xdb8) return true;               // 2001:db8::/32 documentation
+  // ISATAP (RFC 5214) puts an IPv4 address in the last 32 bits behind the
+  // interface identifier 0000:5efe (0200:5efe when that address is globally
+  // unique), under any prefix, so no prefix rule sees it. The embedded
+  // address decides: 2600::5efe:7f00:1 carries 127.0.0.1 and is private, and
+  // an address that carries a public one is left as it is (1.14.28).
+  if ((g[4] & 0xfdff) === 0 && g[5] === 0x5efe && V4_BLOCKED.some(c => inV4Range(embeddedV4(g[6], g[7]), c))) return true;
   return false;
 }
 
