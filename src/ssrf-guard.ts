@@ -75,8 +75,12 @@ const V4_BLOCKED = [
   '169.254.0.0/16',   // link-local, includes cloud metadata
   '172.16.0.0/12',    // private
   '192.0.0.0/24',     // IETF protocol assignments
+  '192.0.2.0/24',     // TEST-NET-1, documentation
+  '192.88.99.0/24',   // 6to4 relay anycast, deprecated
   '192.168.0.0/16',   // private
   '198.18.0.0/15',    // benchmarking
+  '198.51.100.0/24',  // TEST-NET-2, documentation
+  '203.0.113.0/24',   // TEST-NET-3, documentation
   '224.0.0.0/4',      // multicast
   '240.0.0.0/4',      // reserved, includes 255.255.255.255
 ];
@@ -155,6 +159,13 @@ export function isPrivateAddress(ipRaw: string): boolean {
   if (g[0] === 0x2002) return true;                                 // 2002::/16 6to4
   if (g[0] === 0x2001 && g[1] === 0) return true;                   // 2001::/32 Teredo: the client's IPv4 sits, inverted, in the last 32 bits (reported privately 2026-12-01, 1.14.20)
   if (g[0] === 0x2001 && g[1] === 0xdb8) return true;               // 2001:db8::/32 documentation
+  // The rest of the special-purpose space no payment endpoint lives in (1.14.29).
+  if (g[0] === 0x100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // 100::/64 discard-only
+  if (g[0] === 0x2001 && g[1] === 2 && g[2] === 0) return true;     // 2001:2::/48 benchmarking
+  if (g[0] === 0x2001 && g[1] === 3) return true;                   // 2001:3::/32 AMT relays
+  if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x20) return true;     // 2001:20::/28 ORCHIDv2 identifiers, not routable
+  if (g[0] === 0x3fff && (g[1] & 0xf000) === 0) return true;        // 3fff::/20 documentation
+  if (g[0] === 0x5f00) return true;                                 // 5f00::/16 segment routing identifiers
   // ISATAP (RFC 5214) puts an IPv4 address in the last 32 bits behind the
   // interface identifier 0000:5efe (0200:5efe when that address is globally
   // unique), under any prefix, so no prefix rule sees it. The embedded

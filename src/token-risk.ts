@@ -64,10 +64,14 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   // would otherwise add up (a stablecoin that can pause and blacklist). It
   // used to lower every score, so a record flagged as a honeypot or an
   // imitation and trust-listed as well read "low" (reported privately
-  // 2026-12-02, 1.14.22).
+  // 2026-12-02, 1.14.22). An airdrop scam and a token that cannot be sold in
+  // full are not owner powers either, so they keep their score as well
+  // (1.14.29). The power to change a balance stays under the trust list: a
+  // trust-listed stablecoin carries that flag.
   if (flag(r.trust_list)) {
     notes.push('On GoPlus trust list (well-known token).');
-    if (!flags.includes('honeypot') && !flags.includes('fake_token')) score = Math.min(score, 5);
+    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all'];
+    if (!flags.some(f => contradictsTrust.includes(f))) score = Math.min(score, 5);
   }
   score = Math.min(100, score);
   const level: RiskLevel = score >= 60 ? 'high' : score >= 25 ? 'medium' : 'low';

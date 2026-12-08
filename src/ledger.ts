@@ -18,6 +18,7 @@
  */
 import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, utimesSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { printableText } from './text.js';
 import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost, hostMatches } from './policy.js';
 
 /**
@@ -530,6 +531,7 @@ export class Ledger {
     const rows = this.payments({ limit: Number.MAX_SAFE_INTEGER, since }).reverse().filter(r => until === undefined || Date.parse(String(r.ts)) <= until);
     const cell = (v: unknown) => {
       let s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+      s = printableText(s); // a line written before 1.14.29 may hold an escape sequence an endpoint sent
       if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
       return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     };

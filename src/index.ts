@@ -25,6 +25,7 @@ z.config({
   },
 });
 import { assertPublicUrl, safeFetch, finalUrlOf, stripUrlUserinfo } from './ssrf-guard.js';
+import { printableLine, printableText } from './text.js';
 import {
   deriveX402Payment,
   isWithinCap,
@@ -1422,7 +1423,7 @@ const HOST_MAX_ARRAY = 1000;
 /** Host JSON with every string, array and nesting level bounded (an 8 KB body of nested arrays became a 32 MB result, round 3). */
 function boundHostData(v: unknown, depth: number): unknown {
   if (depth > HOST_MAX_DEPTH) throw new Error(`The AgentWallet API host returned JSON nested deeper than ${HOST_MAX_DEPTH} levels; refusing it.`);
-  if (typeof v === 'string') return v.length > HOST_MAX_STRING ? v.slice(0, HOST_MAX_STRING) + ' [truncated by agentwallet-mcp]' : v;
+  if (typeof v === 'string') { const t = printableText(v); return t.length > HOST_MAX_STRING ? t.slice(0, HOST_MAX_STRING) + ' [truncated by agentwallet-mcp]' : t; } // line breaks stay, other control characters go (1.14.29)
   if (Array.isArray(v)) return v.slice(0, HOST_MAX_ARRAY).map(x => boundHostData(x, depth + 1));
   if (v && typeof v === 'object') {
     const out: Record<string, unknown> = {};
@@ -1683,6 +1684,8 @@ function boundedError(e: unknown): Error {
   // The user and password of any URL in the text go too: fetch refuses a URL
   // with credentials by quoting it whole (1.14.27).
   m = stripUrlUserinfo(m);
+  // Control characters other than tab and line breaks never belong in an error (1.14.29).
+  m = printableText(m);
   return new Error(m.length > ERROR_MAX_CHARS ? m.slice(0, ERROR_MAX_CHARS) + ' … [error text truncated by agentwallet-mcp]' : m);
 }
 
@@ -1937,7 +1940,8 @@ async function askHuman(lines: string[], timeoutMs: number): Promise<'accept' | 
   let r: { action: string; content?: Record<string, unknown> };
   try {
     r = await server.server.elicitInput({
-      message: lines.join('\n'),
+      // Each line is one printable line, whatever was interpolated into it (1.14.29).
+      message: lines.map(printableLine).join('\n'),
       requestedSchema: { type: 'object', properties: { approve: { type: 'boolean', title: 'Approve this payment', description: 'true signs it, false refuses it' } }, required: ['approve'] },
     }, { timeout: timeoutMs });
   } catch (e) {
@@ -2035,7 +2039,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.28',
+    version: '1.14.29',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2818,10 +2822,15 @@ function redirectRefusedText(e: HostPolicyRefusal): string {
   return `${e.message} ${e.from} answered with a redirect to that host; the redirect was not followed and nothing was sent to ${e.host}.`;
 }
 
-/** Text an endpoint wrote, bounded so it cannot flood the agent's context. */
+/**
+ * Text an endpoint wrote, bounded so it cannot flood the agent's context and
+ * kept to one printable line: it reaches the approval question a person
+ * answers, tool errors and the receipts export, and a terminal would act on
+ * an escape sequence in any of them (1.14.29).
+ */
 function serverText(s: unknown): string | null {
   if (s === undefined || s === null) return null;
-  const t = String(s);
+  const t = printableLine(String(s));
   return t.length > 300 ? t.slice(0, 300) + '…' : t;
 }
 
