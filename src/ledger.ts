@@ -18,7 +18,7 @@
  */
 import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, utimesSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { printableText } from './text.js';
+import { printableText, printableJson } from './text.js';
 import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost, hostMatches } from './policy.js';
 
 /**
@@ -474,11 +474,11 @@ export class Ledger {
 
   /** The spend never happened (signing or broadcast failed before anything left this process). */
   void(ref: number, detail: string): void {
-    try { this.follow({ kind: 'void', ref, outcome: 'void', detail: detail.slice(0, 300) }); } catch (e) { console.error(`[agentwallet] ledger void failed: ${(e as Error).message}`); }
+    try { this.follow({ kind: 'void', ref, outcome: 'void', detail: printableText(detail).slice(0, 300) }); } catch (e) { console.error(`[agentwallet] ledger void failed: ${(e as Error).message}`); }
   }
   /** What the endpoint or chain said afterwards. Never throws: the payment already happened. */
   settle(ref: number, outcome: string, detail: string | null): void {
-    try { this.follow({ kind: 'settle', ref, outcome: outcome.slice(0, 40), detail: detail ? detail.slice(0, 300) : null }); } catch (e) { console.error(`[agentwallet] ledger settle failed: ${(e as Error).message}`); }
+    try { this.follow({ kind: 'settle', ref, outcome: printableText(outcome).slice(0, 40), detail: detail ? printableText(detail).slice(0, 300) : null }); } catch (e) { console.error(`[agentwallet] ledger settle failed: ${(e as Error).message}`); }
   }
 
   size(): number { this.sync(); return this.entries.length; }
@@ -520,7 +520,14 @@ export class Ledger {
       if (opts.outcome !== undefined && outcome !== opts.outcome) continue;
       const { prev: _p, hash: _h, kind: _k, ...rest } = e;
       const retry = retries.get(e.seq);
-      out.push({ ...rest, outcome, outcome_detail: f?.detail ?? null, outcome_at: f?.ts ?? null, ...(retry ? { last_retry: retry } : {}) });
+      // What an endpoint or a node said is kept printable on the way out
+      // (1.14.30), for list_payments and both exports: a line written by an
+      // earlier version may hold a control character or a direction override.
+      const shown = (v: unknown) => typeof v === 'string' ? printableText(v) : v;
+      const row: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries({ ...rest, outcome, outcome_detail: f?.detail ?? null, outcome_at: f?.ts ?? null })) row[k] = shown(v);
+      if (retry) row.last_retry = { outcome: shown(retry.outcome), detail: shown(retry.detail), at: retry.at };
+      out.push(row);
     }
     return out;
   }
@@ -540,7 +547,7 @@ export class Ledger {
 
   /** JSONL of every spend, oldest first. */
   jsonl(since?: number, until?: number): string {
-    return this.payments({ limit: Number.MAX_SAFE_INTEGER, since }).reverse().filter(r => until === undefined || Date.parse(String(r.ts)) <= until).map(r => JSON.stringify(r)).join('\n') + '\n';
+    return this.payments({ limit: Number.MAX_SAFE_INTEGER, since }).reverse().filter(r => until === undefined || Date.parse(String(r.ts)) <= until).map(r => JSON.stringify(r, printableJson)).join('\n') + '\n';
   }
 }
 

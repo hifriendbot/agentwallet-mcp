@@ -34,7 +34,8 @@ ok('a row without a scheme (older server) still matches', () => {
 ok('approvalResourceUrl strips userinfo, query and fragment', () => {
   assert.strictEqual(approvalResourceUrl('https://shop.example/pay?id=1#x'), 'https://shop.example/pay');
   assert.strictEqual(approvalResourceUrl('https://coinbase.com@evil.example/pay'), 'https://evil.example/pay');
-  assert.strictEqual(approvalResourceUrl('https://paywall.test\\@coinbase.com/pay'), 'https://paywall.test/@coinbase.com/pay');
+  // The "@" of a path is escaped since 1.14.30, so the server keeps the URL.
+  assert.strictEqual(approvalResourceUrl('https://paywall.test\\@coinbase.com/pay'), 'https://paywall.test/%40coinbase.com/pay');
 });
 
 console.log(`\naudit-1138: ${passed} passed`);

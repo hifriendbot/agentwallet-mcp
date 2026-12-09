@@ -9,6 +9,7 @@
  */
 import { safeFetch } from './ssrf-guard.js';
 import { lookupTrustedDecimals, assetLabel, resolveNetworkChainId } from './x402-payment.js';
+import { printableLine } from './text.js';
 
 export const BAZAAR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402/discovery/resources';
 const PAGE = 100;
@@ -36,27 +37,29 @@ export interface DiscoveredResource {
   last_updated: string | null;
 }
 
-const cut = (v: unknown, n: number): string | null => v === undefined || v === null ? null : String(v).slice(0, n);
+// A listing is written by whoever registered it: every text field is one printable line (1.14.30).
+const cut = (v: unknown, n: number): string | null => v === undefined || v === null ? null : printableLine(String(v)).slice(0, n);
 
 /** A raw item to the bounded shape the agent sees. */
 export function summarize(it: BazaarItem): DiscoveredResource | null {
   if (!it || typeof it.resource !== 'string' || !/^https:\/\//i.test(it.resource)) return null;
+  if (printableLine(it.resource) !== it.resource) return null; // a URL holds no control character; such a listing is dropped
   const prices = (Array.isArray(it.accepts) ? it.accepts : []).slice(0, 6).map(a => {
-    const network = String(a?.network ?? '').slice(0, 60);
+    const network = printableLine(String(a?.network ?? '')).slice(0, 60);
     const chainId = resolveNetworkChainId(network);
-    const asset = String(a?.asset ?? '').slice(0, 80);
+    const asset = printableLine(String(a?.asset ?? '')).slice(0, 80);
     const raw = String(a?.amount ?? a?.maxAmountRequired ?? '');
     let amount: string | null = null;
     if (chainId !== null && /^\d{1,40}$/.test(raw)) {
       const d = asset ? lookupTrustedDecimals(chainId, asset) : (chainId >= 900 && chainId <= 902 ? 9 : 18);
       if (d !== null) amount = formatRaw(raw, d);
     }
-    return { amount, asset: chainId !== null && asset ? assetLabel(chainId, asset) : (asset || 'native'), network, chain_id: chainId, scheme: String(a?.scheme ?? '').slice(0, 20) };
+    return { amount, asset: chainId !== null && asset ? assetLabel(chainId, asset) : (asset || 'native'), network, chain_id: chainId, scheme: printableLine(String(a?.scheme ?? '')).slice(0, 20) };
   });
-  const tags = Array.isArray(it.tags) ? it.tags.slice(0, 10).map(t => String(t).slice(0, 40)) : [];
+  const tags = Array.isArray(it.tags) ? it.tags.slice(0, 10).map(t => printableLine(String(t)).slice(0, 40)) : [];
   return {
     resource: it.resource.slice(0, 500),
-    method: String(it.extensions?.bazaar?.info?.input?.method ?? 'GET').toUpperCase().slice(0, 10),
+    method: printableLine(String(it.extensions?.bazaar?.info?.input?.method ?? 'GET')).toUpperCase().slice(0, 10),
     service: cut(it.serviceName, 120),
     description: cut(it.description, 400),
     prices, tags, last_updated: cut(it.lastUpdated, 40),

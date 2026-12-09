@@ -251,9 +251,9 @@ await check('a word with a non-zero byte above the address is refused too', () =
   assert.equal(deniedCalldataWord(denyPolicy, '0x12345678' + dirty + other), DENIED);
   assert.equal(deniedCalldataWord(denyPolicy, '0x12345678' + other + other + dirtyHigh), DENIED);
 });
-await check('control: other addresses, and the address off a word boundary, are not matched', () => {
+await check('control: other addresses are not matched; the address off a word boundary is matched since 1.14.30', () => {
   assert.equal(deniedCalldataWord(denyPolicy, '0x12345678' + other + other), null);
-  assert.equal(deniedCalldataWord(denyPolicy, '0x12345678' + '00' + clean + '00'.repeat(31)), null);
+  assert.equal(deniedCalldataWord(denyPolicy, '0x12345678' + '00' + clean + '00'.repeat(31)), DENIED);
 });
 
 /* R. the resource key */

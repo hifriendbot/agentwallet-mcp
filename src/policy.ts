@@ -114,6 +114,13 @@ export function parsePolicy(text: string): Policy {
     if (!/^[1-9]\d*$/.test(k) || !Number.isSafeInteger(Number(k))) throw new Error(`policy field native_budget.${k}: the key must be the chain id in plain decimal with no leading zeros (for example "8453"); written any other way the budget would match no chain.`);
     if (!v.daily && !v.monthly && !v.total) throw new Error(`policy field native_budget.${k}: set daily, monthly or total.`);
   }
+  // The same for the dollar budget and for a per_host entry (1.14.30): one
+  // with no figure in it loaded, was reported by spend_policy and bounded
+  // nothing, while the rest of the policy behaved as if a limit were set.
+  if (p.budget && !p.budget.daily && !p.budget.monthly && !p.budget.total) throw new Error('policy field budget: set daily, monthly or total; an empty budget would bound nothing.');
+  for (const [k, v] of Object.entries(p.per_host || {})) {
+    if (!v.daily && !v.monthly && !v.per_payment) throw new Error(`policy field per_host.${k}: set daily, monthly or per_payment; an empty entry would bound nothing.`);
+  }
   if (p.approval?.above && p.approval?.max && units(p.approval.max) < units(p.approval.above)) throw new Error('policy field approval.max: must be at least approval.above.');
   if (p.tools?.allow && p.tools?.deny) throw new Error('policy field tools: use allow or deny, not both.');
   if (p.hosts?.allow && p.hosts.allow.length === 0) throw new Error('policy field hosts.allow: an empty allow list would refuse every host; remove it or list hosts.');
@@ -253,26 +260,26 @@ export function namedTokenCallAllowed(p: Policy, chainId: number, to: string, wh
 }
 
 /**
- * The first address in recipients.deny that appears as a whole 32-byte
- * argument word of the calldata, or null. A call the policy cannot price is
+ * The first address in recipients.deny that appears anywhere in the
+ * arguments of the calldata, or null. A call the policy cannot price is
  * passed at a listed contract without its arguments being understood, so a
- * receiver the operator had denied went out inside it (reported privately
- * 2026-12-01, 1.14.20). Only aligned words are compared: an address packed
- * inside a bytes argument (a swap path, a nested call) is not seen, and
- * recipients.allow is not applied this way at all, because an argument word
- * that is a token or a pool is not a recipient.
+ * receiver the operator had denied went out inside it (1.14.20).
+ * recipients.allow is not applied this way at all, because an argument that
+ * is a token or a pool is not a recipient.
  */
 export function deniedCalldataWord(p: Policy, data: string): string | null {
   const deny = new Set((p.recipients?.deny || []).filter(a => /^0x[0-9a-fA-F]{40}$/.test(a)).map(a => a.slice(2).toLowerCase()));
   if (!deny.size || !/^0x[0-9a-fA-F]{8}/.test(data)) return null;
   const args = data.slice(10).toLowerCase();
-  for (let i = 0; i + 64 <= args.length; i += 64) {
-    const w = args.slice(i, i + 64);
-    // The low 20 bytes are the address. Contracts built before Solidity 0.8,
-    // and any that mask the word, act on it whatever the other 12 bytes hold,
-    // and until 1.14.21 only a zero-padded word matched (reported privately
-    // 2026-12-02).
-    if (deny.has(w.slice(24))) return '0x' + w.slice(24);
+  // The calldata is read at every byte, not word by word (1.14.30). An
+  // address is 20 bytes wherever it sits: in the low bytes of an argument
+  // word whatever the other 12 hold (1.14.21), in a dynamic argument whose
+  // offset is not a multiple of 32 (a contract decodes one at any offset, and
+  // the word then straddles two of the 32-byte positions that were read), or
+  // packed with no padding inside a bytes argument such as a swap path.
+  for (let i = 0; i + 40 <= args.length; i += 2) {
+    const a = args.slice(i, i + 40);
+    if (deny.has(a)) return '0x' + a;
   }
   return null;
 }

@@ -42,6 +42,7 @@ import { typedDataFor, type Eip3009Authorization } from './x402-eip3009.js';
 import { uptoTypedData, type UptoPermit2Authorization } from './x402-permit2.js';
 import { openKeyfile } from './keyfile.js';
 import { markMaybeLive } from './maybe-live.js';
+import { printableLabel, printableLine } from './text.js';
 
 /* ── Key loading ─────────────────────────────────────────────────── */
 
@@ -261,7 +262,7 @@ export async function localTokenBalance(chainId: number, token: Address) {
   const d = Number(decimalsRaw);
   const safe = Number.isInteger(d) && d >= 0 && d <= 36 ? d : null;
   return {
-    address, chain_id: chainId, token, symbol: String(symbol).replace(/[\u0000-\u001f\u007f-\u009f]/g, '').slice(0, 64), // the same 64-char display bound get_token_info applies (round 6)
+    address, chain_id: chainId, token, symbol: printableLabel(String(symbol)).slice(0, 64), // the same 64-char display bound get_token_info applies (round 6)
     decimals: safe,
     balance_raw: raw.toString(),
     balance: safe === null ? null : formatUnits(raw, safe),
@@ -940,7 +941,7 @@ async function localSendGuarded(
  */
 export async function localSimulate(chainId: number, to: Address, valueWei: bigint, data?: Hex): Promise<Record<string, unknown>> {
   const guards: Record<string, string> = {};
-  const refuse = (stage: string, e: unknown) => ({ ok: false, stage, refusal: (e as Error).message.split('\n')[0].slice(0, 500), guards, chain_id: chainId, to, value: valueWei.toString(), signed: false, broadcast: false });
+  const refuse = (stage: string, e: unknown) => ({ ok: false, stage, refusal: printableLine((e as Error).message.split('\n')[0]).slice(0, 500), guards, chain_id: chainId, to, value: valueWei.toString(), signed: false, broadcast: false });
   try { assertWithinNativeCap(valueWei); guards.native_cap = 'ok'; } catch (e) { return refuse('native_cap', e); }
   if (data && data !== '0x') {
     if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) return refuse('calldata', new Error(`calldata is not even-length 0x hex (${data.length} chars)`));

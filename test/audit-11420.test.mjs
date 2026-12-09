@@ -284,8 +284,9 @@ check('controls: another address goes out, and so does calldata with no selector
   assert.match(rawText(byId(cOther)), /tx_hash/, rawText(byId(cOther)));
   assert.match(rawText(byId(cShort)), /tx_hash/, rawText(byId(cShort)));
 });
-check('stated limit: only whole 32-byte argument words are compared, so an address at another offset is not seen', () => {
-  assert.match(rawText(byId(cUnaligned)), /tx_hash/, rawText(byId(cUnaligned)));
+check('an address at an offset that is not a multiple of 32 is seen too (since 1.14.30; it was a stated limit before)', () => {
+  assert.match(rawText(byId(cUnaligned)), /recipients\.deny/, rawText(byId(cUnaligned)));
+  assert.doesNotMatch(rawText(byId(cUnaligned)), /tx_hash/);
 });
 check('stated limit: recipients.allow binds the shapes the policy decodes, not the words of a shape it does not know', () => {
   assert.match(rawText(byId(cAllowList)), /tx_hash/, rawText(byId(cAllowList)));

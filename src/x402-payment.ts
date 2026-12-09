@@ -450,10 +450,16 @@ export interface ApprovalWant {
   url?: string;    // the URL being paid; an approval requested for another host or path does not cover it (1.14.28)
 }
 
-/** The url stored with an approval request: origin and path only, never userinfo or a query (round 3). */
+/**
+ * The url stored with an approval request: origin and path only, never
+ * userinfo or a query (round 3). An "@" in the path is written "%40"
+ * (1.14.30): the server keeps no URL that holds an "@", because one in front
+ * of the host would make its email name the wrong host, and an approval
+ * stored without a URL could not be held to one.
+ */
 export function approvalResourceUrl(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + canonicalPath(u.pathname); // the same spelling authorizationResource keys on (1.14.25)
+  return canonicalOrigin(u) + canonicalPath(u.pathname).replace(/@/g, '%40'); // otherwise the spelling authorizationResource keys on (1.14.25)
 }
 
 /**
@@ -559,8 +565,14 @@ export function approvalRefusal(
   // and an amount within the maximum. The query is not part of it (the
   // request never stored one). A row with no URL (the server stores none
   // when the path holds an "@" or a backslash, and the email then names no
-  // host) binds what it always did.
+  // host) bound only the other fields until 1.14.30, so it could be spent
+  // at any URL that named the same recipient. It now covers no payment: the
+  // request sends such a path with the "@" escaped, the server keeps it, and
+  // a row that still has no URL was not requested for this one.
   const stored = typeof row?.url === 'string' ? row.url.trim() : '';
+  if (!stored && want.url !== undefined) {
+    return { error: `Approval ${approvalId} is not tied to a URL, so it cannot be held to this one and does not cover this payment. Ask for a new approval for this URL.` };
+  }
   if (stored && want.url !== undefined) {
     const approvedFor = approvalUrlKey(stored);
     const payingFor = approvalUrlKey(want.url);

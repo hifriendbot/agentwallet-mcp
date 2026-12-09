@@ -8,8 +8,8 @@
  *    link-local, private or carrier-NAT address is private; one that carries
  *    a public address is left alone and keeps its own spelling.
  * A. An approval covers the URL it was requested for: host and path, not
- *    the query. approvalRefusal() refuses another host or another path, and
- *    still accepts a row that stored no URL.
+ *    the query. approvalRefusal() refuses another host or another path
+ *    (and, since 1.14.30, a row that stored no URL).
  * E. The same, end to end: pay_x402 on a hosted wallet with an approval
  *    requested for /item-a signs nothing for /item-b and pays /item-a.
  *
@@ -122,8 +122,8 @@ await check('a path the server stored without a character it drops still matches
   assert.equal(approvalRefusal('7', row('https://shop.example/a%5Eb'), want('https://shop.example/a%5Eb'), false), null);
   assert.equal(approvalRefusal('7', row('https://shop.example/a%7Bb%7D'), want('https://shop.example/a{b}'), false), null);
 });
-await check('control: a row that stored no URL binds what it always did', () => {
-  for (const u of ['', null, undefined]) assert.equal(approvalRefusal('7', row(u), want('https://anywhere.example/x'), false), null, String(u));
+await check('a row that stored no URL covers no payment (since 1.14.30; until then it bound only the other fields)', () => {
+  for (const u of ['', null, undefined]) assert.match(approvalRefusal('7', row(u), want('https://anywhere.example/x'), false).error, /not tied to a URL/, String(u));
   assert.match(approvalRefusal('7', { ...row(''), pay_to: '0x' + '22'.repeat(20) }, want(A), false).error, /does not cover/);
 });
 await check('control: the fields bound before 1.14.28 are still checked first', () => {
