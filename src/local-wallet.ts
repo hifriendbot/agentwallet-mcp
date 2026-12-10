@@ -464,9 +464,43 @@ const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
    lowers what an earlier send holds. An allowance really lowered on chain is
    therefore still counted at the older figure until that hold lapses: the
    guard refuses for a few minutes rather than trust a transaction it cannot
-   see mined. */
+   see mined.
+
+   The window alone ended a hold whether or not its transaction had been
+   mined. A send whose fee kept it waiting past the window was forgotten
+   while the node still showed the old allowance, so the next cap-sized
+   increase passed and the two were mined one behind the other: twice the
+   cap, and once more for every further wait. Since 1.14.31 a hold whose
+   send took a nonce is kept past its window until the wallet's mined
+   transaction count has passed that nonce, which is when the node's
+   allowance shows whatever that nonce did. A count that cannot be read
+   keeps the hold. */
 const ALLOWANCE_HOLD_MS = 5 * 60 * 1000;
-const allowanceHolds = new Map<string, Array<{ total: bigint; until: number; owner: object }>>();
+/** One send's handle on the holds it wrote; `nonce` is set once the send has taken one, `mined` once the chain has used it. */
+export interface AllowanceHoldOwner { nonce?: number; mined?: boolean }
+type AllowanceHold = { total: bigint; until: number; owner: AllowanceHoldOwner };
+const allowanceHolds = new Map<string, AllowanceHold[]>();
+const holdCounts = (h: AllowanceHold, now: number): boolean => h.until > now || (h.owner.nonce !== undefined && !h.owner.mined);
+/**
+ * Asks the node how many of the wallet's transactions are mined and marks the
+ * holds past their window whose nonce is among them. Called before the
+ * allowance is read, so a hold is only let go on a count older than the
+ * allowance figure that replaces it.
+ */
+async function settleAllowanceHolds(key: string, chainId: number): Promise<void> {
+  const now = Date.now();
+  const waiting = (allowanceHolds.get(key) ?? []).filter((h) => h.until <= now && h.owner.nonce !== undefined && !h.owner.mined);
+  if (!waiting.length) return;
+  let mined: number;
+  try {
+    const { pub } = clients(chainId);
+    mined = await pub.getTransactionCount({ address: getLocalAddress(), blockTag: 'latest' });
+  } catch {
+    return; // not known to be mined: the holds stay
+  }
+  if (!Number.isInteger(mined)) return;
+  for (const h of waiting) if (h.owner.nonce! < mined) h.owner.mined = true;
+}
 function releaseAllowanceHolds(owner: object): void {
   for (const [key, held] of allowanceHolds) {
     const kept = held.filter((h) => h.owner !== owner);
@@ -474,14 +508,14 @@ function releaseAllowanceHolds(owner: object): void {
     if (kept.length) allowanceHolds.set(key, kept); else allowanceHolds.delete(key);
   }
 }
-/** The largest total a live hold keeps for this token and spender, 0 when none; entries past their time are dropped. */
+/** The largest total a live hold keeps for this token and spender, 0 when none; entries past their time whose send is mined, or never took a nonce, are dropped. */
 function heldAllowance(key: string): bigint {
   const now = Date.now();
-  const live = (allowanceHolds.get(key) ?? []).filter((h) => h.until > now);
+  const live = (allowanceHolds.get(key) ?? []).filter((h) => holdCounts(h, now));
   if (live.length) allowanceHolds.set(key, live); else allowanceHolds.delete(key);
   return live.reduce((most, h) => (h.total > most ? h.total : most), 0n);
 }
-function holdAllowance(key: string, total: bigint, owner: object): void {
+function holdAllowance(key: string, total: bigint, owner: AllowanceHoldOwner): void {
   heldAllowance(key); // drops what has lapsed, so a key that is only ever written cannot grow without bound
   allowanceHolds.set(key, [...(allowanceHolds.get(key) ?? []), { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner }]);
 }
@@ -726,6 +760,9 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     const spenderWord = wordAt(0);
     if (spenderWord.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (spender word has ${spenderWord.length / 2} bytes, expected 32).`);
     const spender = ('0x' + spenderWord.slice(24)) as Address;
+    const holdKey = `${chainId}:${token.toLowerCase()}:${spender.toLowerCase()}`;
+    // Before the allowance is read: which earlier sends the chain has mined (1.14.31).
+    await settleAllowanceHolds(holdKey, chainId);
     let current: bigint;
     try {
       const { pub } = clients(chainId);
@@ -738,14 +775,13 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     }
     // Read after the await and written before the next one, so two sends
     // checked at the same moment cannot both start from the same figure.
-    const holdKey = `${chainId}:${token.toLowerCase()}:${spender.toLowerCase()}`;
     const pending = heldAllowance(holdKey);
     const total = (pending > current ? pending : current) + amount;
     if (total > capRaw) {
       throw new Error(
         `Blocked by local guard: ${layout.what} of ${amount} base units would leave a standing allowance of ${total} base units ` +
         `for ${spender}, above AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals)` +
-        (pending > current ? `, counting an approval or increase this server sent in the last few minutes that the node does not show yet` : '') + `. ` +
+        (pending > current ? `, counting an approval or increase this server sent that the node does not show yet (counted for five minutes, and after that until its transaction is mined)` : '') + `. ` +
         `Use approve with an absolute amount; the cap itself is the operator's to change.`
       );
     }
@@ -794,7 +830,7 @@ export async function localSend(
 ): Promise<LocalSendResult> {
   // What an allowance increase in this send holds against the cap (see
   // allowanceHolds) is given back when the send fails with nothing broadcast.
-  const hold = {};
+  const hold: AllowanceHoldOwner = {};
   const stage = { broadcast: false };
   // One send at a time per chain (1.14.26). The token cap judges an allowance
   // increase on what the sends before it leave, which holds only if they are
@@ -829,7 +865,7 @@ async function localSendGuarded(
   valueWei: bigint,
   data: Hex | undefined,
   fees: FeeOverrides | undefined,
-  hold: object,
+  hold: AllowanceHoldOwner,
   stage: { broadcast: boolean }
 ): Promise<LocalSendResult> {
   assertWithinNativeCap(valueWei);
@@ -890,6 +926,8 @@ async function localSendGuarded(
   // the one computed from the signed transaction, never the node's answer.
   const address = getLocalAddress();
   const nonce = await account.nonceManager!.consume({ address, chainId, client: pub });
+  // What this send holds against the token cap stays held until the chain has used this nonce (1.14.31).
+  hold.nonce = nonce;
   // Nothing has left the process until sendRawTransaction below. If preparing
   // or signing throws, the nonce just taken was never used: hand it back, or
   // every later send in this process goes out one nonce ahead and waits in the

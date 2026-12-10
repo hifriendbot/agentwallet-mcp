@@ -340,7 +340,7 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
 const PERMIT2_OTHER: Record<string, string> = {
   '2a2d80d1': 'permit (batch)', '36c78516': 'transferFrom', '0d58b1db': 'transferFrom (batch)', cc53287f: 'lockdown',
   '30f28b7a': 'permitTransferFrom', edd9444b: 'permitTransferFrom (batch)', '137c29fe': 'permitWitnessTransferFrom', fe8ec1a7: 'permitWitnessTransferFrom (batch)',
-  '3ff9dcb1': 'invalidateNonces', '65d9723c': 'invalidateUnorderedNonces',
+  '3ff9dcb1': 'invalidateUnorderedNonces', '65d9723c': 'invalidateNonces', // the two names were the wrong way round until 1.14.31; both were refused either way
 };
 /* Protocol calls the policy does not price but whose calldata names the
    account they credit or pay. Each is still an unpriced call: it needs its
@@ -824,7 +824,16 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
  * a recipient where the spend is reserved.
  */
 function paymentTargetsAllowed(chainId: number, token: string, option: X402Requirement, isUpto: boolean): { ok: true } | { ok: false; reason: string } {
-  if (!token) return { ok: true };
+  // The chain's coin: the payment is a plain send to payTo, which runs the
+  // code of a contract it is sent to, and assertSendTarget refuses a payTo in
+  // contracts.deny when the send is made. quote_x402 never reached that
+  // check and answered would_pay for a payment pay_x402 then refused
+  // (1.14.31); both ask here now, before anything is reserved.
+  if (!token) {
+    return contractDenied(POL(), String(option.payTo), chainId)
+      ? { ok: false, reason: `policy denies contract ${serverText(option.payTo)} on chain ${chainId} (contracts.deny); a send with no calldata still runs the code of a contract it is sent to.` }
+      : { ok: true };
+  }
   const targets = [token];
   if (isUpto) {
     targets.push(permit2Address(chainId), X402_UPTO_PERMIT2_PROXY);
@@ -952,8 +961,10 @@ const NOT_HANDLED = Symbol('not-handled');
  * travels beside the request body, never inside it, so no tool argument can
  * set it. `rentReserved` is the token-account rent, in lamports, that the
  * policy reserved for an SPL send (0n when the recipient's account existed).
+ * `decimals` is the mint's own decimals as the reservation read them, used
+ * when the caller named none (1.14.31).
  */
-interface LocalContext { rentReserved?: bigint }
+interface LocalContext { rentReserved?: bigint; decimals?: number }
 
 function localChainId(body?: Record<string, unknown>, qs?: URLSearchParams): number {
   const fromBody = body?.chain_id;
@@ -1019,7 +1030,12 @@ async function routeLocally(
           String(body.token_mint),
           to,
           value,
-          Number(body.token_decimals ?? 6),
+          // The caller's figure when one was given; otherwise the mint's own,
+          // as the reservation read it. The fallback used to be 6 whatever
+          // the mint, so a send that named no decimals was refused for every
+          // mint that is not 6 (1.14.31). The signer still reads the mint
+          // and refuses a figure that differs.
+          Number(body.token_decimals ?? local?.decimals ?? 6),
           chainId,
           local?.rentReserved
         );
@@ -1197,7 +1213,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // The signer reads the recipient's token account again when it builds the
     // send. It is handed the rent this reservation counted, and refuses to
     // create an account on more (1.14.16).
-    if (d.kind === 'spl' && isSolanaLocalMode()) local = { rentReserved: d.carried?.rent ? BigInt(d.carried.raw) : 0n };
+    if (d.kind === 'spl' && isSolanaLocalMode()) local = { rentReserved: d.carried?.rent ? BigInt(d.carried.raw) : 0n, decimals: d.decimals };
     const tool = ctx.tool || (m[2] === 'sign' ? 'sign_transaction' : 'send');
     // One line per spend the call makes (a token call that also carries native
     // value makes two); a refusal of a later one releases the earlier ones.
@@ -2073,7 +2089,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.30',
+    version: '1.14.31',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2963,6 +2979,10 @@ tool(
   },
   async ({ url, wallet_id, method, headers: headersJson, body: reqBody, max_payment, prefer_chain, request_approval, approval_id, fresh_authorization }, extra) => {
     const cancel = (extra as { signal?: AbortSignal } | undefined)?.signal;
+    // One spelling of the method for the request, the reuse key and the
+    // ledger (1.14.31): "get" with a body was keyed as GET and then sent with
+    // the body, which fetch refuses, and so was HEAD.
+    method = String(method || 'GET').trim().toUpperCase();
     if (max_payment !== undefined && !/^\d+(\.\d+)?$/.test(String(max_payment).trim())) {
       throw new Error(`max_payment must be a decimal number of stablecoin units, got "${serverText(max_payment)}"; nothing was fetched.`);
     }
@@ -3004,7 +3024,7 @@ tool(
       headers: reqHeaders,
       signal: AbortSignal.timeout(30_000), // 30s timeout
     };
-    if (reqBody && method !== 'GET') {
+    if (reqBody && method !== 'GET' && method !== 'HEAD') {
       reqOptions.body = reqBody;
       if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json';
     }
@@ -3119,8 +3139,8 @@ tool(
     // the cap or approval that admitted it is no longer available (an approval is
     // consumed by the signature, so a retry after a dropped paid request used to
     // dead-end on "already used", round 3). The body counts only when it is sent.
-    const METHOD = (method || 'GET').toUpperCase();
-    const bodyDigest = createHash('sha256').update(METHOD !== 'GET' && reqBody ? reqBody : '').digest('hex').slice(0, 16);
+    const METHOD = method;
+    const bodyDigest = createHash('sha256').update(METHOD !== 'GET' && METHOD !== 'HEAD' && reqBody ? reqBody : '').digest('hex').slice(0, 16);
     const walletKey = anyLocalMode() ? 'local' : String(wallet_id); // the local signer has one key whatever wallet_id says
     // The chain is not part of the tag: a paywall rotating the chain per answer used
     // to harvest one cap-sized nonce per chain for a single purchase (round 8).
@@ -3333,6 +3353,7 @@ tool(
     }
     let releaseSigning: () => void = () => {};
     let mineLock: Promise<void> | null = null;
+    let mineKey: Promise<void> | null = null;
     if (!(cachedAuth && cachedAuth.until > Date.now())) {
       assertNotCancelled(cancel, 'signing');
       const mine = new Promise<void>(r => { releaseSigning = r; });
@@ -3340,7 +3361,7 @@ tool(
       // used to stand in for that and opened the gate under a slow signer, so
       // a second call signed a second nonce (2026-10-04 round 2); every
       // network hop inside the gate carries its own timeout instead.
-      signingInFlight.set(cacheKey, mine);
+      signingInFlight.set(cacheKey, mine); mineKey = mine;
       if (!fresh_authorization) { signingInFlight.set(resourceLock, mine); mineLock = mine; }
     }
 
@@ -3449,7 +3470,11 @@ tool(
       throw e;
     } finally {
       releaseSigning();
-      signingInFlight.delete(cacheKey);
+      // Only this call's own entry (1.14.31). A fresh_authorization call does
+      // not wait and writes its entry over the one in flight; the earlier
+      // call then finished and removed it, so a third call found no one
+      // signing and signed beside the second.
+      if (mineKey && signingInFlight.get(cacheKey) === mineKey) signingInFlight.delete(cacheKey);
       if (signingInFlight.get(resourceLock) === mineLock) signingInFlight.delete(resourceLock);
     }
 
@@ -3463,7 +3488,7 @@ tool(
       headers: retryHeaders,
       signal: cancel ? AbortSignal.any([AbortSignal.timeout(30_000), cancel]) : AbortSignal.timeout(30_000),
     };
-    if (reqBody && method !== 'GET') {
+    if (reqBody && method !== 'GET' && method !== 'HEAD') {
       retryOptions.body = reqBody;
     }
 
@@ -3902,6 +3927,7 @@ tool(
         reqHeaders[k] = v;
       }
     }
+    method = String(method || 'GET').trim().toUpperCase(); // as pay_x402 spells it (1.14.31)
     const host = hostOf(url);
     {
       const early = hostAllowed(POL(), host);
@@ -3909,7 +3935,7 @@ tool(
     }
     await assertPublicUrl(url);
     const opts: RequestInit = { method, headers: reqHeaders, signal: AbortSignal.timeout(30_000) };
-    if (reqBody && method !== 'GET') { opts.body = reqBody; if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json'; }
+    if (reqBody && method !== 'GET' && method !== 'HEAD') { opts.body = reqBody; if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json'; }
     let res: Response;
     try {
       res = await safeFetch(url, opts, undefined, hostPolicyOnRedirect);
