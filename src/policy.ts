@@ -22,8 +22,17 @@ import { z } from 'zod';
 const Dec = z.string().regex(/^\d+(\.\d{1,18})?$/, 'a decimal number as a string, like "5" or "0.25", with at most 18 decimal places');
 const Window = z.object({ daily: Dec.optional(), monthly: Dec.optional(), total: Dec.optional() }).strict();
 const HostPattern = z.string().min(1).max(253).regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i, 'a hostname, or *.example.com for its subdomains');
-const Address = z.string().regex(/^(0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/, 'an EVM address or a Solana address');
-const AssetRef = z.string().regex(/^(\d+:)?(0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44}|native)$/, 'an address or mint, optionally prefixed "chainId:", or "native"');
+// Forty hex digits with no "0x" are an EVM address with its prefix left off.
+// When none of the digits is a zero the text is also valid base58, so it
+// loaded as a Solana address and matched no EVM address at all: a deny entry
+// written that way was counted by spend_policy and refused nothing. With a
+// zero in it the entry already stopped the server; now both do (1.14.32).
+const BARE_HEX = /^[a-fA-F0-9]{40}$/;
+const NEEDS_0X = 'forty hex digits with no "0x" in front; write an EVM address with its 0x prefix (as written it would be read as a Solana address and match no EVM address)';
+const Address = z.string().regex(/^(0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/, 'an EVM address or a Solana address')
+  .refine(v => !BARE_HEX.test(v), NEEDS_0X);
+const AssetRef = z.string().regex(/^(\d+:)?(0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44}|native)$/, 'an address or mint, optionally prefixed "chainId:", or "native"')
+  .refine(v => !BARE_HEX.test(v.replace(/^\d+:/, '')), NEEDS_0X);
 
 export const PolicySchema = z.object({
   version: z.literal(1),
@@ -349,6 +358,21 @@ export function toolAllowed(p: Policy, name: string): boolean {
   if (p.tools?.allow) return p.tools.allow.includes(name);
   if (p.tools?.deny) return !p.tools.deny.includes(name);
   return true;
+}
+
+/**
+ * The first tools.allow or tools.deny entry that names no tool this server
+ * has, or null. The schema checks the characters of a name and nothing else,
+ * so "send_transactoin" in tools.deny loaded, hid nothing and left
+ * send_transaction registered. The server calls this once every tool is
+ * known and stops on an answer, as it does for an unknown policy key (1.14.32).
+ */
+export function unknownToolEntry(p: Policy, known: Iterable<string>): { list: 'allow' | 'deny'; name: string } | null {
+  const have = new Set(known);
+  for (const list of ['allow', 'deny'] as const) {
+    for (const name of p.tools?.[list] || []) if (!have.has(name)) return { list, name };
+  }
+  return null;
 }
 
 /* ── Budget arithmetic (sums come from the ledger) ───────────────── */

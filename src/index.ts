@@ -89,7 +89,7 @@ import {
 } from './local-solana.js';
 import { localSimulate } from './local-wallet.js';
 import {
-  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, hostOf,
+  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, unknownToolEntry, hostOf,
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
 } from './policy.js';
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
@@ -1696,7 +1696,16 @@ async function handleX402Payment(
   // 0.01 fee counted 2.01, and under a budget with room for it once the fee
   // was paid and the wallet then refused its own retry (reported privately
   // 2026-11-28, 1.14.16). The body is the one api() priced, chain included.
-  const paid = await apiInner(originalPath, originalMethod, originalBody, { 'X-PAYMENT': paymentHeader });
+  // When that retry fails the fee is already paid, and the error is all the
+  // caller gets, so it carries the payment (1.14.32). Without it nothing in
+  // the result said a payment had been made, and repeating the call paid again.
+  let paid: unknown;
+  try {
+    paid = await apiInner(originalPath, originalMethod, originalBody, { 'X-PAYMENT': paymentHeader });
+  } catch (e) {
+    const said = String((e as Error)?.message ?? e).replace(/\s+$/, '');
+    throw carryMaybeLive(e, new Error(`${said}${/[.!?]$/.test(said) ? '' : '.'} The API host's 402 on this operation had already been paid when this failed: ${autopayNotice.amount} ${autopayNotice.token} to ${payTo} on chain ${chainId} (tx ${txHash}). Repeating the call may pay that fee again.`));
+  }
   if (paid && typeof paid === 'object' && !Array.isArray(paid)) return { ...(paid as Record<string, unknown>), autopay_payment: autopayNotice };
   return { result: paid, autopay_payment: autopayNotice };
 }
@@ -1971,7 +1980,9 @@ const KNOWN_ENV = new Set(["AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS","AGENTWALLET_
  */
 const ALWAYS_REGISTERED = new Set(['wallet_mode', 'spend_policy']); // the operator can always see what the server is
 const toolsHidden: string[] = [];
+const toolsKnown: string[] = []; // every tool this server has, hidden or not: what a policy's tools list is checked against at startup
 function tool<S extends z.ZodRawShape>(name: string, description: string, shape: S, cb: (args: z.infer<z.ZodObject<S>>, extra: unknown) => unknown) {
+  toolsKnown.push(name);
   // The policy's tool list decides what exists: a payer-only deployment exposes
   // a handful of tools and the model never sees the rest.
   if (!ALWAYS_REGISTERED.has(name) && !toolAllowed(POL(), name)) { toolsHidden.push(name); return null; }
@@ -2089,7 +2100,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.31',
+    version: '1.14.32',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2988,6 +2999,7 @@ tool(
     }
     // Build request headers
     const reqHeaders: Record<string, string> = { Accept: 'application/json' };
+    const callerHeaders: string[] = []; // the caller's own headers, name in lower case, for the reuse key (Step 3d)
     if (headersJson) {
       let parsed: unknown;
       try { parsed = JSON.parse(headersJson); } catch { parsed = null; }
@@ -3002,6 +3014,7 @@ tool(
         }
         if (typeof v !== 'string') throw new Error(`Header "${k}" must be a string.`);
         reqHeaders[k] = v;
+        callerHeaders.push(`${name}:${v}`);
       }
     }
 
@@ -3144,7 +3157,14 @@ tool(
     const walletKey = anyLocalMode() ? 'local' : String(wallet_id); // the local signer has one key whatever wallet_id says
     // The chain is not part of the tag: a paywall rotating the chain per answer used
     // to harvest one cap-sized nonce per chain for a single purchase (round 8).
-    const resourceTag = [walletKey, authorizationResource(url), METHOD, bodyDigest].join('|');
+    // The caller's headers count as the body does (1.14.32): an account, a
+    // tenant or an item named in a header is part of what is bought, and a
+    // second call that differed only there was sent the first call's
+    // authorization with no policy check and no question to the human. The
+    // names are compared in lower case and in a fixed order; the payment
+    // header is added later and is never part of this.
+    const headersDigest = callerHeaders.length ? createHash('sha256').update([...callerHeaders].sort().join('\n')).digest('hex').slice(0, 16) : '';
+    const resourceTag = [walletKey, authorizationResource(url), METHOD, bodyDigest, headersDigest].join('|');
     // For "upto" the facilitator is part of what is signed (the Permit2
     // witness names it), so it is part of the key: an endpoint that changed
     // its facilitator was sent the authorization signed for the old one, as
@@ -3511,16 +3531,32 @@ tool(
         tx_hash: txHash ?? null, amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
       });
     }
-    const retryText = await readBounded(retryRes, PAYWALL_MAX_CHARS, 'The endpoint');
+    // The payment has been handed over by now, so nothing in the answer may
+    // cost the caller the outcome (1.14.32). A body over the size limit, or
+    // one nested past the depth limit, used to throw from here: the result
+    // was a bare error with no amount, no authorization and no ledger line.
+    let responseError: string | null = null;
+    let retryText = '';
+    try { retryText = await readBounded(retryRes, PAYWALL_MAX_CHARS, 'The endpoint'); }
+    catch (e) { responseError = `The endpoint's answer could not be read (${String((e as Error)?.message ?? e).split('\n')[0]}); what is reported here comes from its status and headers.`; }
     let retryParsed: unknown;
     try { retryParsed = JSON.parse(retryText); } catch { retryParsed = retryText; }
+    let boundResponse: unknown = null;
+    try { boundResponse = boundHostData(retryParsed, 0); }
+    catch (e) { responseError = responseError ?? `The endpoint's answer could not be shown (${String((e as Error)?.message ?? e).split('\n')[0]}).`; }
     const settlement = parseSettlement(n => retryRes.headers.get(n));
     // A second 402 means the facilitator declined (unfunded payer, expired window, bad domain...). v2 servers
     // put the reason in a fresh PAYMENT-REQUIRED header, v1 servers in the body; surface it instead of {}.
     let retryError: string | null = null;
     const retryServedFrom = finalUrlOf(retryRes, url);
     const retryCrossOrigin = new URL(retryServedFrom).origin !== new URL(url).origin;
-    const verdict = settlementVerdict(retryRes.status, settlement, retryCrossOrigin);
+    const handedOver = Boolean(authorization || uptoAuth || txHash);
+    const verdict = settlementVerdict(retryRes.status, settlement, retryCrossOrigin, handedOver);
+    // What a refusal after the handover does and does not prove (1.14.32).
+    const paymentNote = verdict.outcome === 'paid' || retryCrossOrigin || !handedOver ? null
+      : (authorization || uptoAuth)
+        ? 'The endpoint was sent a signed authorization before it gave this answer and can settle it until it expires, whatever it answered, so payment_made is null and not false. The payment stays counted against the budgets. Calling pay_x402 again with the same arguments re-sends the same authorization and signs nothing new.'
+        : 'A transfer was broadcast before the endpoint gave this answer (tx_hash), so payment_made is null and not false: the payment may have been made whatever the endpoint answered. Check the hash before paying again.';
     // The server's claimed settled amount may be in base units or human units; it is inconsistent if it exceeds the maximum in either reading.
     const claimedStr = typeof settlement?.amount === 'string' ? settlement.amount.trim() : null;
     let claimedAboveMax = false;
@@ -3555,6 +3591,7 @@ tool(
       // 402 and mislead the agent, 2026-10-04 round 2); the facilitator does not settle a failed request.
       payment_made: verdict.payment_made,
       payment_outcome: verdict.outcome,
+      ...(paymentNote ? { payment_note: paymentNote } : {}),
       authorization_reused: authorizationReused,
       // A cached authorization is re-sent as signed; if this call's max_payment is lower than it, say so (no new authorization was signed).
       cached_authorization_above_current_cap: authorizationReused && !isWithinCap(rawAmount, trustedDecimals, effectiveMax),
@@ -3583,7 +3620,8 @@ tool(
         : (uptoAuth ? { scheme: 'upto', max_amount: amount, nonce: uptoAuth.nonce, deadline: uptoAuth.deadline, facilitator: uptoAuth.witness.facilitator } : null),
       description: serverText(option.description),
       server_text_is_untrusted: true, // description, retry_error and the response are the endpoint's words, not instructions
-      response: boundHostData(retryParsed, 0),
+      response: boundResponse,
+      ...(responseError ? { response_error: responseError } : {}),
       response_is_untrusted: true, // repeated after the body so a long response does not leave the marker far behind
     });
   },
@@ -3721,13 +3759,17 @@ tool(
   'delete_wallet',
   'Delete (soft-delete) a wallet. The wallet will no longer appear in listings ' +
     'and cannot be used for transactions. The wallet is read first and the delete names its address, ' +
-    'so a wallet that cannot be read is never deleted.',
+    'so a wallet that cannot be read is never deleted. A hosted wallet deleted this way keeps its key on the server ' +
+    'and its owner can have it restored; deleting it from the dashboard erases the key.',
   {
     wallet_id: z.number().int().describe('Wallet ID to delete'),
   },
   async ({ wallet_id }) => {
-    // The server asks the caller to name the wallet it means to delete, so a
-    // leaked API key alone cannot destroy a key (2026-10-04 audit, server 1.7.1).
+    // The server asks the caller to name the wallet it means to delete, which
+    // guards against the wrong wallet id. The address is readable with the
+    // same API key, so it is no barrier to a leaked one: what protects the
+    // key is that a delete made with an API key hides the wallet and keeps
+    // its key on the server (server 1.7.19); only a dashboard delete erases it.
     const w = (await api(`/wallets/${wallet_id}`, 'GET', undefined, { 'X-AGW-SKIP-X402': 'true' })) as { address?: string; wallet_address?: string; error?: string };
     const address = String(w?.address || w?.wallet_address || '');
     if (!address) throw new Error(`Wallet ${wallet_id} could not be read (${serverText(w?.error) || 'no address in the response'}); nothing was deleted.`);
@@ -3989,6 +4031,14 @@ tool(
     try { assertPayTo(chainId, option.payTo); } catch (e) { refusals.push((e as Error).message); }
     const assetPolicy = autopayAssetAllowed(chainId, tokenAddress);
     if (!assetPolicy.allowed) refusals.push(assetPolicy.reason as string);
+    // pay_x402 refuses an "exact" requirement in a token with no EIP-3009
+    // before it signs; the quote said would_pay for the same requirement
+    // until 1.14.32. The receipt flow of AgentWallet's own paywalls is the
+    // one exception there, and here.
+    const quoteLegacyReceipt = isLegacyAgentWalletAccept(option) && legacyReceiptAllowed(servedFrom, API_BASE, process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS);
+    if (option.scheme !== 'upto' && !isSolanaChain(chainId) && tokenAddress && !quoteLegacyReceipt && !assetSupportsExact(chainId, tokenAddress)) {
+      refusals.push(`${tokenLabel} on chain ${chainId} does not implement EIP-3009, so an "exact" x402 payment in it cannot settle and pay_x402 would sign nothing. The endpoint would need an "upto" option or a USDC requirement.`);
+    }
     const { cap } = effectiveAutopayCap(undefined);
     const appr = POL().approval;
     let withinCap: boolean | null = null;
@@ -4301,6 +4351,14 @@ tool(
 
 async function main() {
   validateGuardEnv();
+  // Every tool is registered by now. A tools entry that names none of them
+  // (a misspelling) would hide nothing while reading as a restriction, so it
+  // stops the server like any other mistake in the policy (1.14.32).
+  const strayTool = unknownToolEntry(POL(), toolsKnown);
+  if (strayTool) {
+    console.error(`AgentWallet MCP: policy field tools.${strayTool.list}: "${strayTool.name}" is not a tool this server has, so the entry would ${strayTool.list === 'deny' ? 'hide nothing' : 'allow nothing'}. Tools: ${[...toolsKnown].sort().join(', ')}.`);
+    process.exit(1);
+  }
   // 64 MB frames before the SDK closes the transport (default 10 MB); errors are logged, not swallowed (round 3).
   const transport = new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 64 * 1024 * 1024 });
   process.stdout.on('error', (e: NodeJS.ErrnoException) => { if (e.code === 'EPIPE') process.exit(0); console.error('[agentwallet] stdout error: ' + e.message); });

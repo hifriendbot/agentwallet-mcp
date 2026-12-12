@@ -27,9 +27,10 @@ ok('an exact approval does not cover an upto payment', () => {
   const r = approvalRefusal('1', row, { ...want, scheme: 'upto' }, false);
   assert.ok(r && /scheme/.test(r.error), JSON.stringify(r));
 });
-ok('a row without a scheme (older server) still matches', () => {
+ok('a row without a scheme covers no payment that names one (it matched any scheme until 1.14.32; the server stores one on every row)', () => {
   const { scheme, ...old } = row;
-  assert.strictEqual(approvalRefusal('1', old, { ...want, scheme: 'upto' }, false), null);
+  const r = approvalRefusal('1', old, { ...want, scheme: 'upto' }, false);
+  assert.ok(r && /scheme/.test(r.error), JSON.stringify(r));
 });
 ok('approvalResourceUrl strips userinfo, query and fragment', () => {
   assert.strictEqual(approvalResourceUrl('https://shop.example/pay?id=1#x'), 'https://shop.example/pay');

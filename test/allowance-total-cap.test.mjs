@@ -44,6 +44,7 @@ const server = createServer((req, res) => {
       res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, ...extra }));
     };
     if (rpc.method === 'eth_chainId') return reply({ result: '0x' + CHAIN.toString(16) });
+    if (rpc.method === 'eth_getTransactionCount') return reply({ result: '0x0' }); // nothing waiting to be mined (asked since 1.14.32)
     if (rpc.method === 'eth_call') {
       const data = String(rpc.params?.[0]?.data || '');
       if (data.startsWith('0x313ce567')) return reply({ result: word(decimals) });        // decimals()

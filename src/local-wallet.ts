@@ -501,6 +501,34 @@ async function settleAllowanceHolds(key: string, chainId: number): Promise<void>
   if (!Number.isInteger(mined)) return;
   for (const h of waiting) if (h.owner.nonce! < mined) h.owner.mined = true;
 }
+/* A hold lives in this process. A send still waiting to be mined that this
+   process did not make (it was restarted, or a second client signs with the
+   same key) holds nothing here, and the node shows the allowance from before
+   it, so each further process could add a cap-sized increase behind it. An
+   increase is therefore refused while the wallet has a nonce waiting that
+   this process did not broadcast (1.14.32). The two counts come from the
+   node: one that reports no pending transactions shows no gap, and the
+   check then passes as it did before. */
+const broadcastNonces = new Map<number, Set<number>>();
+function noteBroadcastNonce(chainId: number, nonce: number): void {
+  const set = broadcastNonces.get(chainId) ?? new Set<number>();
+  set.add(nonce);
+  broadcastNonces.set(chainId, set);
+}
+/** The lowest nonce waiting to be mined that this process did not broadcast, or null. Throws when the node will not give the counts. */
+async function foreignPendingNonce(chainId: number): Promise<number | null> {
+  const { pub } = clients(chainId);
+  const address = getLocalAddress();
+  const [mined, pending] = await Promise.all([
+    pub.getTransactionCount({ address, blockTag: 'latest' }),
+    pub.getTransactionCount({ address, blockTag: 'pending' }),
+  ]);
+  if (!Number.isInteger(mined) || !Number.isInteger(pending)) throw new Error('the node gave no usable transaction count');
+  const own = broadcastNonces.get(chainId);
+  if (own) for (const n of own) if (n < mined) own.delete(n); // mined: nothing left to compare
+  for (let n = mined; n < pending && n < mined + 1024; n++) if (!own?.has(n)) return n;
+  return null;
+}
 function releaseAllowanceHolds(owner: object): void {
   for (const [key, held] of allowanceHolds) {
     const kept = held.filter((h) => h.owner !== owner);
@@ -785,6 +813,24 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         `Use approve with an absolute amount; the cap itself is the operator's to change.`
       );
     }
+    // Asked last, when the increase would otherwise pass: is anything waiting
+    // to be mined that this process knows nothing about (1.14.32)?
+    let foreign: number | null;
+    try {
+      foreign = await foreignPendingNonce(chainId);
+    } catch (err) {
+      throw new Error(
+        `Blocked by local guard: could not read the wallet's transaction counts (${String((err as Error).message).split('\n')[0]}), ` +
+        `so a transaction still waiting to be mined cannot be ruled out and the resulting total cannot be checked against AGENTWALLET_MAX_TX_TOKEN.`
+      );
+    }
+    if (foreign !== null) {
+      throw new Error(
+        `Blocked by local guard: the wallet has a transaction waiting to be mined (nonce ${foreign}) that this server did not send, ` +
+        `so the allowance the node reports may be about to change and the total this ${layout.what} would leave cannot be checked against AGENTWALLET_MAX_TX_TOKEN. ` +
+        `Retry once it is mined, or use approve with an absolute amount; the cap itself is the operator's to change.`
+      );
+    }
     if (hold) holdAllowance(holdKey, total, hold);
   } else if (hold && amount > 0n && ABSOLUTE_APPROVAL_SPENDER_WORD[selector] !== undefined) {
     // approve sets the allowance outright, and the wallet's transactions are
@@ -946,6 +992,7 @@ async function localSendGuarded(
   const localHash = keccak256(signed);
   let reported: string;
   stage.broadcast = true;
+  noteBroadcastNonce(chainId, nonce); // this process's own, for the allowance check (1.14.32)
   try {
     reported = await pub.sendRawTransaction({ serializedTransaction: signed });
   } catch (e) {

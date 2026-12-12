@@ -553,7 +553,10 @@ export function approvalRefusal(
     && Number(row?.chain_id) === want.chainId
     && String(row?.asset ?? '').toLowerCase() === want.asset.toLowerCase()
     && String(row?.pay_to ?? '').toLowerCase() === want.payTo.toLowerCase()
-    && (!want.scheme || !row?.scheme || String(row.scheme) === want.scheme)
+    // A scheme missing on either side is a value, not a wildcard (1.14.32):
+    // the server stores one on every row and this client names one on every
+    // request, so a row without a scheme covers no payment that has one.
+    && String(row?.scheme ?? '') === String(want.scheme ?? '')
     && /^\d+$/.test(value) && /^\d+$/.test(want.rawAmount)
     && BigInt(value) >= BigInt(want.rawAmount);
   if (!covers) {

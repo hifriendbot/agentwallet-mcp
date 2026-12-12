@@ -317,11 +317,18 @@ export function sanitizeRequired(req: X402PaymentRequired): X402PaymentRequired 
  * case used to be labelled "not_delivered" with payment_made false, which
  * said the opposite. No path produces "not_delivered" any more; ledgers
  * written before 1.14.23 may still carry it.
+ *
+ * 1.14.32: `handedOver` says a signed authorization was sent with the
+ * request, or a transfer was broadcast before it. The endpoint holds that
+ * authorization and can settle it until it expires, and a broadcast transfer
+ * does not come back, so its refusal (a 402, a 5xx, success:false) is its
+ * word and no proof that nothing was paid: payment_made is null there, where
+ * it used to be false. The outcome keeps the endpoint's answer.
  */
-export function settlementVerdict(status: number, settlement: { success?: unknown } | null, crossOrigin: boolean): { payment_made: boolean | null; outcome: 'paid' | 'refused' | 'server_reports_failure' | 'unknown' } {
+export function settlementVerdict(status: number, settlement: { success?: unknown } | null, crossOrigin: boolean, handedOver = false): { payment_made: boolean | null; outcome: 'paid' | 'refused' | 'server_reports_failure' | 'unknown' } {
   if (crossOrigin) return { payment_made: null, outcome: 'unknown' };
-  if (status < 200 || status >= 300) return { payment_made: false, outcome: 'refused' };
-  if (settlement && settlement.success === false) return { payment_made: false, outcome: 'server_reports_failure' };
+  if (status < 200 || status >= 300) return { payment_made: handedOver ? null : false, outcome: 'refused' };
+  if (settlement && settlement.success === false) return { payment_made: handedOver ? null : false, outcome: 'server_reports_failure' };
   return { payment_made: true, outcome: 'paid' };
 }
 
