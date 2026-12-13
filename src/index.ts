@@ -87,7 +87,7 @@ import {
   mintDecimalsStrict,
   splAccountRent,
 } from './local-solana.js';
-import { localSimulate } from './local-wallet.js';
+import { localSimulate, envSwitch, SWITCH_ENV } from './local-wallet.js';
 import {
   loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, unknownToolEntry, hostOf,
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
@@ -860,7 +860,7 @@ function paymentTargetsAllowed(chainId: number, token: string, option: X402Requi
  * Throws for an unbounded approval: under a policy always, and otherwise
  * unless the operator allowed it.
  */
-const unlimitedApprovalsAllowed = (): boolean => !POLICY.path && process.env.AGENTWALLET_ALLOW_UNLIMITED_APPROVAL === '1';
+const unlimitedApprovalsAllowed = (): boolean => !POLICY.path && envSwitch('AGENTWALLET_ALLOW_UNLIMITED_APPROVAL', false);
 const unlimitedApprovalsReport = (): string => POLICY.path
   ? 'refused (a spend policy is set; no budget can count an unlimited allowance)'
   : unlimitedApprovalsAllowed() ? 'allowed by the operator (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1)' : 'refused by default (the operator can set AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1 while no policy is set)';
@@ -1938,6 +1938,15 @@ function validateGuardEnv(): void {
   if (defaultChain && !/^[1-9]\d{0,15}$/.test(defaultChain)) {
     throw new Error(`AGENTWALLET_CHAIN_ID must be a chain id in decimal digits (8453 for Base), got "${defaultChain.slice(0, 40)}".`);
   }
+  // The on/off settings were the only guard variables not checked here, and
+  // each read compared the exact strings "0" and "1": AGENTWALLET_APPROVALS=false
+  // and AGENTWALLET_TOKEN_RISK=false left both running, "true" on the three
+  // that are off by default left them off, and the server started without a
+  // word (until 1.14.33). Blank still means the default.
+  for (const name of SWITCH_ENV) {
+    const v = (process.env[name] ?? '').trim();
+    if (v !== '' && v !== '0' && v !== '1') throw new Error(`${name} must be 0 (off) or 1 (on), got "${v.slice(0, 40)}". Any other spelling stops the server, so that a switch cannot stay where the operator did not leave it.`);
+  }
   const perHour = process.env.AGENTWALLET_MAX_AUTOPAY_PER_HOUR;
   if (perHour !== undefined && !/^\d+$/.test(perHour.trim())) {
     throw new Error(`AGENTWALLET_MAX_AUTOPAY_PER_HOUR must be a whole number (0 disables internal auto-pay), got "${perHour}".`);
@@ -2100,7 +2109,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.32',
+    version: '1.14.33',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2560,7 +2569,7 @@ tool(
     // Asset risk rides along with the approval (issue #13). It never blocks; it is the
     // caller's call. Skipped for Permit2, which only moves what a signature allows.
     let risk: unknown = null;
-    if (spender.toLowerCase() !== permit2Address(chain_id).toLowerCase() && process.env.AGENTWALLET_TOKEN_RISK !== '0') {
+    if (spender.toLowerCase() !== permit2Address(chain_id).toLowerCase() && envSwitch('AGENTWALLET_TOKEN_RISK', true)) {
       try { risk = await assessTokenRisk(chain_id, token, (to, data) => ethCallHex(chain_id, to, data)); } catch { risk = null; }
     }
 
@@ -3255,7 +3264,7 @@ tool(
         ...(clamped ? { max_payment_ignored: `max_payment ${max_payment} exceeds the operator ceiling AGENTWALLET_MAX_AUTOPAY=${effectiveMax}; only the operator can raise it.` } : {}),
         network: option.network, chain_id: chainId, pay_to: option.payTo, description: serverText(option.description), server_text_is_untrusted: true,
       };
-      const wantApproval = request_approval ?? (process.env.AGENTWALLET_APPROVALS !== '0');
+      const wantApproval = request_approval ?? envSwitch('AGENTWALLET_APPROVALS', true);
       if (approval_id) {
         if (!willSign) {
           return jsonResponse({ ...overCap, approval_id, error: `Approval ${approval_id} cannot cover this payment: it is a broadcast transfer (native coin, Solana, or an AgentWallet receipt paywall), which the hosted signer does not bind to an approval, so the same id would lift the cap on every call. Approvals cover EIP-3009 "exact" and Permit2 "upto" authorizations only.` });
@@ -3397,7 +3406,7 @@ tool(
         payerDelegationInfo = await payerDelegation(chainId, payer);
         const allowance = decodeUint(await ethCallHex(chainId, tokenAddress, permit2AllowanceCalldata(payer, chainId)));
         const needsApproval = allowance < BigInt(rawAmount);
-        if (needsApproval && !(process.env.AGENTWALLET_PERMIT2_AUTO_APPROVE === '1' && assetPolicy.via === 'stablecoin')) {
+        if (needsApproval && !(envSwitch('AGENTWALLET_PERMIT2_AUTO_APPROVE', false) && assetPolicy.via === 'stablecoin')) {
           return jsonResponse({
             status: 402, payment_required: true, payment_made: false, permit2_approval_needed: true,
             token: tokenLabel, token_address: tokenAddress, chain_id: chainId, payer, permit2: permit2Address(chainId),
@@ -3675,7 +3684,7 @@ tool(
     chain_id: z.number().int().describe('Chain ID'),
   },
   async ({ token, chain_id }) => {
-    if (process.env.AGENTWALLET_TOKEN_RISK === '0') {
+    if (!envSwitch('AGENTWALLET_TOKEN_RISK', true)) {
       // The operator said no third-party lookups; approve_token honoured it, this tool did not (round 5).
       return jsonResponse({ token, chain_id, risk: { source: 'none', notes: ['The GoPlus lookup is disabled by AGENTWALLET_TOKEN_RISK=0; no third party was contacted.'] } });
     }
@@ -4244,8 +4253,8 @@ tool(
           max_autopay_per_hour: AUTOPAY_PER_HOUR,
           autopay_assets: (process.env.AGENTWALLET_AUTOPAY_ASSETS || '').trim() || 'registry stablecoins only',
           x402_max_timeout_seconds: maxAuthWindowSeconds(),
-          approvals: process.env.AGENTWALLET_APPROVALS !== '0',
-          permit2_auto_approve: process.env.AGENTWALLET_PERMIT2_AUTO_APPROVE === '1',
+          approvals: envSwitch('AGENTWALLET_APPROVALS', true),
+          permit2_auto_approve: envSwitch('AGENTWALLET_PERMIT2_AUTO_APPROVE', false),
           legacy_paywall_origins: (process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS || '').trim() || 'none (API host only)',
           note: 'These bound pay_x402 on hosted wallets too; the hosted signer adds its own pause, daily limit and approval checks.',
         },
@@ -4266,11 +4275,11 @@ tool(
       autopay_assets: (process.env.AGENTWALLET_AUTOPAY_ASSETS || '').trim() || 'registry stablecoins only',
       x402_max_timeout_seconds: maxAuthWindowSeconds(),
       per_tx_cap_token: (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim() || 'not set (ERC-20 and SPL transfers are uncapped)',
-      allow_unknown_token_calls: process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS === '1',
+      allow_unknown_token_calls: envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false),
       unlimited_approvals: unlimitedApprovalsReport(),
       token_decimals_pins: parseDecimalPins(process.env.AGENTWALLET_TOKEN_DECIMALS).size,
-      token_risk_lookup: process.env.AGENTWALLET_TOKEN_RISK !== '0',
-      permit2_auto_approve: process.env.AGENTWALLET_PERMIT2_AUTO_APPROVE === '1',
+      token_risk_lookup: envSwitch('AGENTWALLET_TOKEN_RISK', true),
+      permit2_auto_approve: envSwitch('AGENTWALLET_PERMIT2_AUTO_APPROVE', false),
       legacy_paywall_origins: (process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS || '').trim() || 'none (API host only)',
       default_chain_id: (process.env.AGENTWALLET_CHAIN_ID || '').trim() || '8453',
     };

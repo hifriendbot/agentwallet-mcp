@@ -208,6 +208,46 @@ function clients(chainId: number) {
 
 /* ── Spend guards ────────────────────────────────────────────────── */
 
+/** The on/off settings: each is "0" or "1", and index.ts stops the server at startup on any other value (1.14.33). */
+export const SWITCH_ENV = ['AGENTWALLET_APPROVALS', 'AGENTWALLET_TOKEN_RISK', 'AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', 'AGENTWALLET_ALLOW_UNLIMITED_APPROVAL', 'AGENTWALLET_PERMIT2_AUTO_APPROVE'] as const;
+
+/**
+ * Read an on/off setting. Every read used to be its own string comparison
+ * with no check at startup, so "false" left a guard the operator meant to
+ * turn off running, and "true" left one they meant to turn on off, without a
+ * word (until 1.14.33). Space around the value is ignored and blank is the
+ * default. A value that is neither "0" nor "1" stops the server at startup;
+ * read here without that check, it leaves the setting at its default.
+ */
+export function envSwitch(name: (typeof SWITCH_ENV)[number], onByDefault: boolean): boolean {
+  const v = (process.env[name] ?? '').trim();
+  return onByDefault ? v !== '0' : v === '1';
+}
+
+/**
+ * Calldata sent to the wallet's own address. An account with no code ignores
+ * it. An account with an EIP-7702 delegation runs the delegate's code as the
+ * wallet itself, so one call with a value of 0 moved the wallet's own tokens
+ * and coin, granted allowances and operator rights, and passed both caps:
+ * the native cap read the outer value, and the token cap found a target that
+ * declines decimals() and took it for a router that "can only pull what an
+ * approval allows" (until 1.14.33). No approval stands behind such a call
+ * and nothing here can read what it wraps, so it is refused: with either
+ * cap set, under a spend policy, and wherever an unlimited approval is
+ * refused. An operator with no cap and no policy who has allowed unlimited
+ * approvals has no guard left for it to pass, and it goes out as before.
+ */
+export function selfCallRefusal(to: string, data?: string): string | null {
+  if (!data || data === '0x') return null;
+  if (String(to).toLowerCase() !== getLocalAddress().toLowerCase()) return null;
+  const capSet = (process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim() !== '' || (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim() !== '';
+  const policySet = (process.env.AGENTWALLET_POLICY || '').trim() !== '';
+  if (!capSet && !policySet && envSwitch('AGENTWALLET_ALLOW_UNLIMITED_APPROVAL', false)) return null;
+  return `Blocked by local guard: calldata sent to the wallet's own address (${to}) is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
+    `runs the delegate's code as the wallet itself, moving the wallet's own balances in calls that no cap, spend policy or approval rule here can read. ` +
+    `Send to the token or the recipient directly. Nothing was signed.`;
+}
+
 /**
  * Per-transaction ceiling for local mode, in native units (ETH, MATIC...).
  * Custodial mode enforces limits server-side; local mode has no server, so the
@@ -681,7 +721,7 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     && (!layout.wrappedNativeOnly || isWrappedNative);
 
   if (!priced) {
-    if (process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS === '1') return;
+    if (envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false)) return;
     // Only a contract that demonstrably declines decimals() is let through.
     // "Answered nonsense" and "could not ask" both refuse: the first is a
     // token with a broken or hostile decimals(), the second is no evidence at
@@ -738,7 +778,7 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
   let decimals = 18;
   if (!layout.wrappedNativeOnly) {
     const probe = await probeTokenDecimals(chainId, token);
-    if (probe === 'not-a-token' && ERC721_SHARED_SELECTORS.has(selector) && process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS !== '1') {
+    if (probe === 'not-a-token' && ERC721_SHARED_SELECTORS.has(selector) && !envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false)) {
       throw new Error(
         `Blocked by local guard: calldata selector 0x${selector} (${layout.what}) is aimed at ${token}, which declines decimals(), so it is not an ERC-20 token: ` +
         `ERC-721 uses this selector for an NFT approval or transfer and the amount word is a token id, which AGENTWALLET_MAX_TX_TOKEN cannot price; ` +
@@ -914,6 +954,8 @@ async function localSendGuarded(
   hold: AllowanceHoldOwner,
   stage: { broadcast: boolean }
 ): Promise<LocalSendResult> {
+  const selfCall = selfCallRefusal(to, data);
+  if (selfCall) throw new Error(selfCall);
   assertWithinNativeCap(valueWei);
   // The node is asked which chain it serves before the cap prices anything
   // on its answers (1.14.20). A failure here is not thrown yet: the cap has
@@ -1027,6 +1069,8 @@ async function localSendGuarded(
 export async function localSimulate(chainId: number, to: Address, valueWei: bigint, data?: Hex): Promise<Record<string, unknown>> {
   const guards: Record<string, string> = {};
   const refuse = (stage: string, e: unknown) => ({ ok: false, stage, refusal: printableLine((e as Error).message.split('\n')[0]).slice(0, 500), guards, chain_id: chainId, to, value: valueWei.toString(), signed: false, broadcast: false });
+  const selfCall = selfCallRefusal(to, data);
+  if (selfCall) return refuse('self_call', new Error(selfCall));
   try { assertWithinNativeCap(valueWei); guards.native_cap = 'ok'; } catch (e) { return refuse('native_cap', e); }
   if (data && data !== '0x') {
     if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) return refuse('calldata', new Error(`calldata is not even-length 0x hex (${data.length} chars)`));
