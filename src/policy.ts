@@ -15,6 +15,40 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
+import bs58 from 'bs58';
+
+/** The chain ids this server gives the Solana clusters. An address there is base58; on every other chain it is 0x hex. */
+const SOLANA_CHAINS = new Set([900, 901, 902]);
+
+/**
+ * Why a list entry could never match anything, or null when it can (1.14.34).
+ * The schema checks the characters of an entry and nothing else, so these
+ * loaded, were counted by spend_policy and bound nothing: a chain prefix of 0
+ * or one too large to be a chain id (no send is ever on that chain), an EVM
+ * address under a Solana chain id or a Solana address under any other (no
+ * address of that kind exists there), and base58 text that does not decode to
+ * the 32 bytes of a Solana address (it equals no account's address). A deny
+ * entry written that way refused nothing.
+ */
+function unmatchable(entry: string): string | null {
+  const i = entry.indexOf(':');
+  const prefix = i < 0 ? null : entry.slice(0, i);
+  const addr = i < 0 ? entry : entry.slice(i + 1);
+  const base58 = addr !== 'native' && !addr.startsWith('0x');
+  if (base58) {
+    let bytes = -1;
+    try { bytes = bs58.decode(addr).length; } catch { bytes = -1; }
+    if (bytes !== 32) return 'it is not a Solana address (the text does not decode to 32 bytes), so it would match no account';
+  }
+  if (prefix !== null) {
+    const id = Number(prefix);
+    if (!Number.isSafeInteger(id) || id < 1) return `"${prefix}" is not a chain id (a whole number from 1 up), so it would match on no chain`;
+    if (addr !== 'native' && base58 !== SOLANA_CHAINS.has(id)) {
+      return base58 ? `it puts a Solana address on chain ${id}, which is not a Solana chain (900, 901 or 902), so it would match nothing` : `it puts an EVM address on Solana chain ${id}, so it would match nothing`;
+    }
+  }
+  return null;
+}
 
 // At most 18 places: units() refuses more, and a figure the schema accepted
 // and the arithmetic refused loaded cleanly and then failed every spend
@@ -136,6 +170,24 @@ export function parsePolicy(text: string): Policy {
   if (p.recipients?.allow && p.recipients.allow.length === 0) throw new Error('policy field recipients.allow: an empty allow list would refuse every recipient; remove it or list addresses.');
   if (p.contracts?.allow && p.contracts.allow.length === 0) throw new Error('policy field contracts.allow: an empty allow list is the default (unpriced calls refused); remove it or list contracts.');
   for (const k of ['allow', 'deny'] as const) for (const e of p.contracts?.[k] || []) if (e.endsWith('native')) throw new Error(`policy field contracts.${k}: "${e}" is not a contract.`);
+  // An entry that could never match stops the server, like any other field
+  // that would otherwise bound nothing (1.14.34; see unmatchable).
+  const lists: Array<[string, readonly string[] | undefined]> = [
+    ['recipients.allow', p.recipients?.allow], ['recipients.deny', p.recipients?.deny], ['assets.allow', p.assets?.allow],
+    ['contracts.allow', p.contracts?.allow], ['contracts.deny', p.contracts?.deny],
+  ];
+  for (const [field, entries] of lists) for (const e of entries || []) {
+    const why = unmatchable(e);
+    if (why) throw new Error(`policy field ${field}: "${e}": ${why}.`);
+  }
+  // contracts.allow is asked only about calldata, and calldata exists only on
+  // EVM chains, so a Solana address there allows nothing. contracts.deny does
+  // take one: it refuses an SPL mint and a send to that address.
+  for (const e of p.contracts?.allow || []) {
+    if (!e.slice(e.indexOf(':') + 1).startsWith('0x')) throw new Error(`policy field contracts.allow: "${e}" is a Solana address; contracts.allow lists EVM contracts that may be sent calldata, so it would allow nothing. To allow an SPL mint use assets.allow.`);
+  }
+  // An approval block with neither figure asks nobody anything (1.14.34).
+  if (p.approval && !p.approval.above && !p.approval.max) throw new Error('policy field approval: set above or max; with neither, nobody is ever asked.');
   return p;
 }
 

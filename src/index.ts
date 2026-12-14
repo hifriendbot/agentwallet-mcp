@@ -637,10 +637,22 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
     // In local mode this process is the payer: when the recipient has no token
     // account yet, the send creates one and the rent is native value leaving
     // the wallet, reserved here from the same reading the signer will make.
-    // The hosted custodian pays its own rent and bounds it on its side.
+    // A hosted wallet pays that rent too, whether the custodian broadcasts
+    // the send or hands back a signed transaction for the caller to
+    // broadcast, and until 1.14.34 a hosted send reserved the token line
+    // alone: SOL left past native_budget, 0.002 a time, with no line written.
+    // Under a policy that counts or refuses the chain's coin, this process
+    // now makes the same reading for a hosted send. It is this process's
+    // reading, not the custodian's: the custodian reads the account again
+    // when it builds the transaction.
     let carried: DescribedSend['carried'];
-    if (isSolanaLocalMode() && to) {
-      const rent = await splAccountRent(mint, to, chainId);
+    const hostedCounts = !anyLocalMode() && Boolean(POLICY.path) && (Boolean(POL().native_budget?.[String(chainId)]) || unpricedRule(POL()) === 'refuse');
+    if ((isSolanaLocalMode() || hostedCounts) && to) {
+      let rent: bigint;
+      try { rent = await splAccountRent(mint, to, chainId); } catch (e) {
+        if (isSolanaLocalMode()) throw e;
+        throw new Error(`policy: the recipient's token account for ${mint} on chain ${chainId} could not be read (${redactRpcSecrets(e)}), so the SOL a send would pay to create it cannot be counted against the policy; refused. Nothing was signed. The reading is made from this process, through AGENTWALLET_SOLANA_RPC_${chainId} or AGENTWALLET_SOLANA_RPC when one is set.`);
+      }
       if (rent > 0n) carried = { raw: rent.toString(), to, rent: true };
     }
     return { kind: 'spl', to, asset: mint, raw: String(body.value ?? '0'), decimals, ...(carried ? { carried } : {}) };
@@ -1852,6 +1864,7 @@ function redactRpcSecrets(err: unknown): string {
 }
 
 const RPC_ERROR_MAX_CHARS = 4000;
+const RPC_SECRET_PART_MIN = 8;
 let rpcPathSecretsCache: string[] | null = null;
 /**
  * The path and query of every configured RPC URL (each with its URL-decoded
@@ -1869,12 +1882,22 @@ function rpcPathSecrets(): string[] {
     out.add(s);
     try { out.add(decodeURIComponent(s)); } catch { /* keep the raw form */ }
   };
+  // A part shorter than this is a word like "v3" or "mainnet", not a key, and
+  // scrubbing it would blank ordinary words out of every error.
+  const addParts = (parts: string[]) => { for (const s of parts) if (s.length >= RPC_SECRET_PART_MIN) add(s); };
   for (const [k, v] of Object.entries(process.env)) {
     if (!/^AGENTWALLET_(RPC_URL|RPC_\d+|SOLANA_RPC|SOLANA_RPC_\d+)$/.test(k) || !v) continue;
     try {
       const u = new URL(v.trim());
       add(u.pathname + u.search);
       if (u.search.length > 1) { add(u.pathname); add(u.search); add(u.search.slice(1)); }
+      // The key on its own as well (1.14.34): it sits in one path segment or
+      // one query value, and a provider that answers "invalid API key: <key>"
+      // repeats that part alone, which none of the joined forms contains.
+      // The same for a user or password written into the URL.
+      addParts(u.pathname.split('/'));
+      addParts(u.search.slice(1).split('&').map(kv => kv.slice(kv.indexOf('=') + 1)));
+      addParts([u.username, u.password]);
     } catch {
       // Not a URL (the scheme forgotten, a bracket left open). The whole value
       // and everything from its first path slash are scrubbed as text
@@ -1883,6 +1906,7 @@ function rpcPathSecrets(): string[] {
       add(raw);
       const afterScheme = raw.includes('://') ? raw.slice(raw.indexOf('://') + 3) : raw;
       if (afterScheme.includes('/')) add(afterScheme.slice(afterScheme.indexOf('/')));
+      addParts(afterScheme.split(/[/?&=@:]/));
     }
   }
   rpcPathSecretsCache = [...out].sort((a, b) => b.length - a.length);
@@ -2109,7 +2133,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.33',
+    version: '1.14.34',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2994,7 +3018,8 @@ tool(
     ),
     fresh_authorization: z.boolean().optional().describe(
       'Sign a new authorization even if one for the same endpoint, amount and recipient is still valid. By default a repeat call ' +
-        'within the validity window re-sends the earlier signature (same nonce, so it cannot settle twice) instead of paying again.',
+        'within the validity window re-sends the earlier signature (same nonce, so it cannot settle twice) instead of paying again. ' +
+        'A transfer that was broadcast and never answered with the resource is re-sent as its hash however late the repeat comes.',
     ),
   },
   async ({ url, wallet_id, method, headers: headersJson, body: reqBody, max_payment, prefer_chain, request_approval, approval_id, fresh_authorization }, extra) => {
@@ -3008,7 +3033,6 @@ tool(
     }
     // Build request headers
     const reqHeaders: Record<string, string> = { Accept: 'application/json' };
-    const callerHeaders: string[] = []; // the caller's own headers, name in lower case, for the reuse key (Step 3d)
     if (headersJson) {
       let parsed: unknown;
       try { parsed = JSON.parse(headersJson); } catch { parsed = null; }
@@ -3023,8 +3047,9 @@ tool(
         }
         if (typeof v !== 'string') throw new Error(`Header "${k}" must be a string.`);
         reqHeaders[k] = v;
-        callerHeaders.push(`${name}:${v}`);
       }
+      // A value fetch cannot send is refused here, by name, before any host is contacted.
+      try { new Headers(reqHeaders); } catch (e) { throw new Error(`Invalid headers: ${printableText(String((e as Error)?.message ?? e)).slice(0, 200)}. Nothing was fetched.`); }
     }
 
     // A host the policy denies is never contacted at all, not even for the quote.
@@ -3172,7 +3197,13 @@ tool(
     // authorization with no policy check and no question to the human. The
     // names are compared in lower case and in a fixed order; the payment
     // header is added later and is never part of this.
-    const headersDigest = callerHeaders.length ? createHash('sha256').update([...callerHeaders].sort().join('\n')).digest('hex').slice(0, 16) : '';
+    // The headers are keyed as fetch sends them (1.14.34), not as the caller
+    // wrote them: fetch strips the space around a value and joins two
+    // spellings of one name, so " alice " and "alice" were one request on
+    // the wire and two keys here, and the second call signed a second
+    // authorization for the same purchase. An "Accept: application/json" the
+    // caller writes out is the one this tool sends anyway.
+    const headersDigest = createHash('sha256').update([...new Headers(reqHeaders)].map(([n, v]) => `${n}:${v}`).sort().join('\n')).digest('hex').slice(0, 16);
     const resourceTag = [walletKey, authorizationResource(url), METHOD, bodyDigest, headersDigest].join('|');
     // For "upto" the facilitator is part of what is signed (the Permit2
     // witness names it), so it is part of the key: an endpoint that changed
@@ -3374,8 +3405,10 @@ tool(
         const [, live] = other;
         return jsonResponse({
           status: 402, payment_required: true, payment_made: false,
-          error: `This resource already holds a live authorization signed ${Math.round((Date.now() - live.signedAt) / 1000)} s ago for ${live.amount} on chain ${live.chainId} (the endpoint's requirement changed between answers: amount, recipient, asset, scheme, chain or facilitator). It is re-sent by calling pay_x402 again with the same arguments once the endpoint asks for the same requirement. Nothing more is signed for this resource until that authorization expires.`,
-          live_authorization: { amount: live.amount, chain_id: live.chainId, valid_until: new Date(live.until).toISOString(), payer: live.payer },
+          error: Number.isFinite(live.until)
+            ? `This resource already holds a live authorization signed ${Math.round((Date.now() - live.signedAt) / 1000)} s ago for ${live.amount} on chain ${live.chainId} (the endpoint's requirement changed between answers: amount, recipient, asset, scheme, chain or facilitator). It is re-sent by calling pay_x402 again with the same arguments once the endpoint asks for the same requirement. Nothing more is signed for this resource until that authorization expires.`
+            : `A transfer of ${live.amount} on chain ${live.chainId} was broadcast for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago (tx ${live.txHash}) and the endpoint has not answered it with the resource; its requirement has changed since (amount, recipient, asset, scheme or chain). The transfer is on chain and does not expire, so nothing more is paid for this resource: calling pay_x402 again with the same arguments re-sends that hash once the endpoint asks for the same requirement. Only fresh_authorization=true pays this resource again.`,
+          live_authorization: { amount: live.amount, chain_id: live.chainId, valid_until: Number.isFinite(live.until) ? new Date(live.until).toISOString() : null, tx_hash: live.txHash, payer: live.payer },
           requested_amount: amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
         });
       }
@@ -3472,9 +3505,16 @@ tool(
         paymentHeader = Buffer.from(JSON.stringify({ x402Version, scheme: option.scheme, network: option.network, payload: { txHash } })).toString('base64');
       }
       if (!authorizationReused) {
+        // A signed authorization stops being settleable when its window ends,
+        // so its entry ends with it. A broadcast transfer does not come
+        // back: its entry used to lapse after the same window, and an
+        // identical call after that broadcast a second transfer for a
+        // purchase the endpoint had never delivered. The receipt is now kept
+        // until the endpoint answers it with the resource (Step 6), however
+        // late the retry comes (1.14.34).
         const until = authorization ? Number(authorization.validBefore) * 1000
           : uptoAuth ? Number(uptoAuth.deadline) * 1000
-          : Date.now() + maxAuthWindowSeconds() * 1000; // a broadcast transfer: the hash stays valid, re-sending it never pays twice
+          : Infinity;
         signedPayments.set(cacheKey, { headerName, paymentHeader, txHash, authorization, uptoAuth, payer, until, resource: resourceTag, amount, signedAt: Date.now(), chainId, ledgerSeq });
         signedOk = true;
         // A receipt on stderr the moment a signature exists, so a result the transport
@@ -3561,11 +3601,19 @@ tool(
     const retryCrossOrigin = new URL(retryServedFrom).origin !== new URL(url).origin;
     const handedOver = Boolean(authorization || uptoAuth || txHash);
     const verdict = settlementVerdict(retryRes.status, settlement, retryCrossOrigin, handedOver);
+    // A broadcast receipt the endpoint has now answered with the resource is
+    // a finished purchase: from here its entry lasts one window, as it always
+    // did, and an identical call after that is a new purchase. Until then it
+    // is kept (1.14.34; see the cache write in Step 5).
+    if (txHash && verdict.outcome === 'paid') {
+      const kept = signedPayments.get(cacheKey);
+      if (kept && kept.txHash === txHash && kept.until === Infinity) kept.until = Date.now() + maxAuthWindowSeconds() * 1000;
+    }
     // What a refusal after the handover does and does not prove (1.14.32).
     const paymentNote = verdict.outcome === 'paid' || retryCrossOrigin || !handedOver ? null
       : (authorization || uptoAuth)
         ? 'The endpoint was sent a signed authorization before it gave this answer and can settle it until it expires, whatever it answered, so payment_made is null and not false. The payment stays counted against the budgets. Calling pay_x402 again with the same arguments re-sends the same authorization and signs nothing new.'
-        : 'A transfer was broadcast before the endpoint gave this answer (tx_hash), so payment_made is null and not false: the payment may have been made whatever the endpoint answered. Check the hash before paying again.';
+        : 'A transfer was broadcast before the endpoint gave this answer (tx_hash), so payment_made is null and not false: the payment may have been made whatever the endpoint answered. Calling pay_x402 again with the same arguments re-sends this hash and pays nothing more, however much later; check the hash before paying again with fresh_authorization.';
     // The server's claimed settled amount may be in base units or human units; it is inconsistent if it exceeds the maximum in either reading.
     const claimedStr = typeof settlement?.amount === 'string' ? settlement.amount.trim() : null;
     let claimedAboveMax = false;
