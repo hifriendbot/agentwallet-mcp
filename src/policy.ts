@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
+import { expandIPv6 } from './ssrf-guard.js';
 
 /** The chain ids this server gives the Solana clusters. An address there is base58; on every other chain it is 0x hex. */
 const SOLANA_CHAINS = new Set([900, 901, 902]);
@@ -55,7 +56,37 @@ function unmatchable(entry: string): string | null {
 // (1.14.20). Like any other mistake in the file, it now stops the server.
 const Dec = z.string().regex(/^\d+(\.\d{1,18})?$/, 'a decimal number as a string, like "5" or "0.25", with at most 18 decimal places');
 const Window = z.object({ daily: Dec.optional(), monthly: Dec.optional(), total: Dec.optional() }).strict();
-const HostPattern = z.string().min(1).max(253).regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i, 'a hostname, or *.example.com for its subdomains');
+// A hostname, "*.example.com" for its subdomains, or an IPv6 address in the
+// brackets a URL writes it in (1.14.35: until then no entry could name a host
+// reached by its IPv6 address, so hosts.deny and per_host could not bind one).
+const HostPattern = z.string().min(1).max(253).regex(/^(\[[0-9a-f:.]+\]|(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)$/i, 'a hostname, *.example.com for its subdomains, or an IPv6 address in brackets like [2001:db8::1]');
+
+/**
+ * Why a host entry could never match the host of any URL, or null when it can
+ * (1.14.35). The policy compares an entry with the host the URL parser gives,
+ * and that parser rewrites an address: 0x08080808, 134744072, 010.0.0.1,
+ * 1.2.3.04 and 123.456 all come out in dotted decimal, an IPv6 address comes
+ * out in its shortest spelling, and a name that ends in a number and is no
+ * address is no URL at all. An entry written in one of those spellings
+ * loaded, was reported by spend_policy and matched nothing: a deny entry
+ * refused nothing and a per_host ceiling bound nothing. The reason names the
+ * spelling to write instead.
+ */
+function unmatchableHost(pattern: string): string | null {
+  const wild = pattern.startsWith('*.');
+  const name = (wild ? pattern.slice(2) : pattern).toLowerCase();
+  const asked = (wild ? 'a.' : '') + name;
+  let parsed: string;
+  try { parsed = new URL(`https://${asked}/`).hostname; } catch {
+    return name.startsWith('[')
+      ? 'it is not an IPv6 address, so no URL can name it and it would match nothing'
+      : 'no URL can name this host, so it would match nothing (a name whose last part is a number is read as an IPv4 address and must be one; a part that starts with "xn--" must be valid punycode)';
+  }
+  const canonical = canonicalHost(parsed);
+  if (canonical === asked) return null;
+  if (wild) return `a URL that names a host under it is read as another host ("${canonical}" for "${asked}"), so it would match nothing`;
+  return `a URL that names this host is read as "${canonical}", so the entry as written would match nothing; write "${canonical}"`;
+}
 // Forty hex digits with no "0x" are an EVM address with its prefix left off.
 // When none of the digits is a zero the text is also valid base58, so it
 // loaded as a Solana address and matched no EVM address at all: a deny entry
@@ -186,6 +217,14 @@ export function parsePolicy(text: string): Policy {
   for (const e of p.contracts?.allow || []) {
     if (!e.slice(e.indexOf(':') + 1).startsWith('0x')) throw new Error(`policy field contracts.allow: "${e}" is a Solana address; contracts.allow lists EVM contracts that may be sent calldata, so it would allow nothing. To allow an SPL mint use assets.allow.`);
   }
+  // The same for a host entry (1.14.35; see unmatchableHost).
+  const hostLists: Array<[string, readonly string[] | undefined]> = [
+    ['hosts.allow', p.hosts?.allow], ['hosts.deny', p.hosts?.deny], ['per_host', Object.keys(p.per_host || {})],
+  ];
+  for (const [field, entries] of hostLists) for (const e of entries || []) {
+    const why = unmatchableHost(e);
+    if (why) throw new Error(`policy field ${field}: "${e}": ${why}.`);
+  }
   // An approval block with neither figure asks nobody anything (1.14.34).
   if (p.approval && !p.approval.above && !p.approval.max) throw new Error('policy field approval: set above or max; with neither, nobody is ever asked.');
   return p;
@@ -222,11 +261,24 @@ export function needsLedger(p: Policy): boolean {
  * the root label's trailing dot. "api.example.com." (and its %2E spelling)
  * names the same host as "api.example.com", TLS accepts either, and Node's URL
  * parser keeps the dot, so the raw hostname slipped past hosts.deny and
- * per_host (reported privately 2026-10-24, 1.14.5). IP literals pass through.
+ * per_host (reported privately 2026-10-24, 1.14.5). An IPv4 address passes
+ * through. An IPv6 address that only wraps an IPv4 one ("[::ffff:203.0.113.7]",
+ * which the URL parser writes "[::ffff:cb00:7107]") is that IPv4 address:
+ * the connection goes to the same machine, so it is the same host to every
+ * list and to the ledger's per-host sums. Until 1.14.35 it was a host of its
+ * own, outside a deny entry or a ceiling written for the IPv4 address. Any
+ * other IPv6 address stays as the URL parser writes it, in brackets.
  */
 export function canonicalHost(host: string): string {
   let h = host.trim().toLowerCase();
-  if (h.startsWith('[')) return h;
+  if (h.startsWith('[')) {
+    // Only the IPv4-mapped form (::ffff:a.b.c.d) is unwrapped: that is the one a
+    // network stack connects to the IPv4 address itself. Any other form that
+    // embeds four bytes is an address of its own and stays one.
+    const g = h.endsWith(']') ? expandIPv6(h.slice(1, -1)) : null;
+    if (g && g.slice(0, 5).every(x => x === 0) && g[5] === 0xffff) return `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
+    return h;
+  }
   while (h.endsWith('.')) h = h.slice(0, -1);
   return h;
 }
@@ -330,6 +382,28 @@ export function namedTokenCallAllowed(p: Policy, chainId: number, to: string, wh
  */
 export function deniedCalldataWord(p: Policy, data: string): string | null {
   const deny = new Set((p.recipients?.deny || []).filter(a => /^0x[0-9a-fA-F]{40}$/.test(a)).map(a => a.slice(2).toLowerCase()));
+  return firstAddressIn(deny, data);
+}
+
+/**
+ * The same reading for contracts.deny (1.14.35): the first contract the
+ * operator denied on this chain that appears anywhere in the arguments, or
+ * null. A token in contracts.deny was refused as the asset of a transfer or
+ * an approval and still went out as the asset a listed protocol call names
+ * (the loan token of a borrow, the asset of a withdrawal, a token in a swap
+ * path).
+ */
+export function deniedContractWord(p: Policy, data: string, chainId: number): string | null {
+  const deny = new Set<string>();
+  for (const e of p.contracts?.deny || []) {
+    const i = e.indexOf(':');
+    const addr = i < 0 ? e : e.slice(i + 1);
+    if ((i < 0 || Number(e.slice(0, i)) === chainId) && /^0x[0-9a-fA-F]{40}$/.test(addr)) deny.add(addr.slice(2).toLowerCase());
+  }
+  return firstAddressIn(deny, data);
+}
+
+function firstAddressIn(deny: Set<string>, data: string): string | null {
   if (!deny.size || !/^0x[0-9a-fA-F]{8}/.test(data)) return null;
   const args = data.slice(10).toLowerCase();
   // The calldata is read at every byte, not word by word (1.14.30). An
@@ -359,6 +433,19 @@ export function deniedCalldataWord(p: Policy, data: string): string | null {
  */
 export function unpricedRule(p: Policy): 'refuse' | 'allow' {
   return p.unpriced_spends ?? (p.budget || Object.keys(p.per_host || {}).length > 0 ? 'refuse' : 'allow');
+}
+
+/**
+ * Did the operator write "unpriced_spends": "refuse" in the file? The word
+ * then holds for every spend no dollar limit can price, whether or not a
+ * dollar limit is set (1.14.35). Until then it was applied like the default,
+ * only where a budget or a matching per_host entry stood: under a policy of
+ * the word and a native_budget alone, a token outside the registry, an NFT
+ * and the coin of a chain with no native_budget all went out, while
+ * spend_policy reported "refuse".
+ */
+export function unpricedRefusedByWord(p: Policy): boolean {
+  return p.unpriced_spends === 'refuse';
 }
 
 export function chainAllowed(p: Policy, chainId: number): { ok: true } | { ok: false; reason: string } {

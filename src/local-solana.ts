@@ -253,6 +253,20 @@ function assertWithinSplCap(rawAmount: bigint, decimals: number) {
   }
 }
 
+/**
+ * What the local per-transaction caps say to an x402 payment of this size,
+ * with nothing signed: null, or the refusal a send would get. `mint` is ''
+ * for SOL. quote_x402 asks, so that it refuses what pay_x402 would (1.14.35).
+ */
+export function solanaPaymentCapRefusal(mint: string, raw: string, decimals: number): string | null {
+  try {
+    if (mint) assertWithinSplCap(BigInt(raw), decimals); else assertWithinSolCap(BigInt(raw));
+    return null;
+  } catch (e) {
+    return String((e as Error).message);
+  }
+}
+
 const CONFIRM_TIMEOUT_MS = 90_000;
 
 /**

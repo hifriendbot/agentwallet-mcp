@@ -790,6 +790,8 @@ const liveRpc = createServer((req, res) => {
       case 'eth_getBlockByNumber': return send({ result: { number: '0x10', baseFeePerGas: '0x3b9aca00', gasLimit: '0x1c9c380', gasUsed: '0x0', timestamp: '0x1', hash: '0x' + '11'.repeat(32), parentHash: '0x' + '22'.repeat(32), transactions: [], miner: '0x' + '00'.repeat(20), nonce: '0x0000000000000000', difficulty: '0x0', extraData: '0x', logsBloom: '0x' + '00'.repeat(256), size: '0x0', stateRoot: '0x' + '33'.repeat(32), transactionsRoot: '0x' + '44'.repeat(32), receiptsRoot: '0x' + '55'.repeat(32), sha3Uncles: '0x' + '66'.repeat(32), totalDifficulty: '0x0', uncles: [] } });
       case 'eth_getTransactionCount': return send({ result: '0x5' });
       case 'eth_sendRawTransaction': return send({ error: { code: -32000, message: 'already known' } }); // the node had the bytes before it answered
+      // The chain's fee oracle is asked before a send on Base (1.14.35); an empty answer is a chain that has none.
+      case 'eth_call': if (String(r.params?.[0]?.to).toLowerCase() === '0x420000000000000000000000000000000000000f') return send({ result: '0x' });
       default: return send({ error: { code: -32601, message: `mock: ${r.method} not served` } });
     }
   });

@@ -31,6 +31,8 @@ import {
   AbiDecodingDataSizeTooSmallError,
   AbiDecodingDataSizeInvalidError,
   keccak256,
+  serializeTransaction,
+  type PublicClient,
   type Address,
   type Hex,
 } from 'viem';
@@ -321,7 +323,7 @@ export interface LocalSendResult {
   chain_id: number;
   mode: 'local';
   signed_locally: true;
-  gas?: string; max_fee_per_gas?: string; worst_case_fee?: string;
+  gas?: string; max_fee_per_gas?: string; worst_case_fee?: string; l1_data_fee?: string;
 }
 
 /**
@@ -907,6 +909,84 @@ export function feeCapWei(): bigint {
   return BigInt(whole + frac.padEnd(18, '0').slice(0, 18));
 }
 
+/**
+ * The built-in chains that are OP Stack rollups. A transaction there pays two
+ * fees: gas at the chain's own price, which gas x maxFeePerGas bounds, and an
+ * L1 data fee for the bytes it posts to Ethereum, which the chain takes from
+ * the sender on top and which no field of the transaction limits. The fee cap
+ * counted the first alone, so a send carrying 100 kB of calldata passed a cap
+ * of 0.01 on a worst case of 0.00003 while the data fee, which follows L1 and
+ * blob prices, was outside it (until 1.14.35).
+ */
+const OP_STACK_CHAINS = new Set([10, 8453, 7777777]);
+/** The fee oracle every OP Stack chain deploys at this address. */
+const OP_GAS_PRICE_ORACLE: Address = '0x420000000000000000000000000000000000000F';
+const OP_ORACLE_ABI = parseAbi([
+  'function getL1FeeUpperBound(uint256 unsignedTxSize) view returns (uint256)',
+  'function getL1Fee(bytes data) view returns (uint256)',
+]);
+
+/**
+ * The L1 data fee of a transaction on an OP Stack chain, read from the
+ * chain's fee oracle before anything is signed; 0 on every other chain. The
+ * figure asked for is the oracle's upper bound for a transaction of this
+ * size, which assumes the bytes do not compress at all; a chain whose oracle
+ * has no such reading is asked for its estimate of these bytes. Either is the
+ * fee at the L1 prices of this moment: the chain charges at the prices of the
+ * block that includes the transaction, so the figure is a reading, not a
+ * promise. A failed reading throws, and the caller refuses the send.
+ */
+async function l1DataFee(
+  chainId: number,
+  pub: PublicClient,
+  tx: { to: Address; value: bigint; data?: Hex; gas: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint; gasPrice?: bigint },
+): Promise<bigint> {
+  if (!OP_STACK_CHAINS.has(chainId)) return 0n;
+  // The nonce is not known yet; the largest one that still fits four bytes stands in, so the size is never understated by it.
+  const shared = { chainId, to: tx.to, value: tx.value, gas: tx.gas, nonce: 0xffffffff, ...(tx.data ? { data: tx.data } : {}) };
+  const unsigned = tx.gasPrice !== undefined
+    ? serializeTransaction({ ...shared, type: 'legacy', gasPrice: tx.gasPrice })
+    : serializeTransaction({ ...shared, type: 'eip1559', maxFeePerGas: tx.maxFeePerGas ?? 0n, maxPriorityFeePerGas: tx.maxPriorityFeePerGas ?? 0n });
+  // An empty answer is what a call to an address with no code gives: there is
+  // no oracle, so the chain is not an OP Stack chain under this id (a local
+  // development chain) and takes no L1 fee. A revert, an error or anything
+  // that is not one word is a reading that failed.
+  const read = async (data: Hex): Promise<bigint | null> => {
+    const out = (await pub.call({ to: OP_GAS_PRICE_ORACLE, data })).data ?? '0x';
+    if (out === '0x') return null;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(out)) throw new Error('the fee oracle did not answer with a number');
+    return BigInt(out);
+  };
+  let fee: bigint | null;
+  try {
+    fee = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getL1FeeUpperBound', args: [BigInt((unsigned.length - 2) / 2)] }));
+  } catch {
+    // No upper-bound reading on this chain: ask for the estimate of these bytes.
+    fee = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getL1Fee', args: [unsigned] }));
+  }
+  return fee ?? 0n;
+}
+
+/**
+ * What the local per-transaction caps say to an x402 payment of this size on
+ * an EVM chain, with nothing signed: null, or the refusal the signer would
+ * give. `token` is '' for the chain's coin. quote_x402 asks, so that it
+ * refuses what pay_x402 would (1.14.35).
+ */
+export async function localPaymentCapRefusal(chainId: number, token: string, payTo: string, raw: string): Promise<string | null> {
+  try {
+    if (!/^\d+$/.test(raw)) return null; // refused by name elsewhere in the quote
+    if (!token) { assertWithinNativeCap(BigInt(raw)); return null; }
+    if (!(process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim()) return null;
+    if (!/^0x[a-fA-F0-9]{40}$/.test(token) || !/^0x[a-fA-F0-9]{40}$/.test(payTo)) return null;
+    const calldata = ('0xa9059cbb' + payTo.slice(2).toLowerCase().padStart(64, '0') + BigInt(raw).toString(16).padStart(64, '0')) as Hex;
+    await assertWithinTokenCap(chainId, token as Address, calldata);
+    return null;
+  } catch (e) {
+    return printableLine(String((e as Error).message).split('\n')[0]).slice(0, 500);
+  }
+}
+
 export async function localSend(
   chainId: number,
   to: Address,
@@ -1000,11 +1080,21 @@ async function localSendGuarded(
   }
   if (maxFeePerGas !== undefined && maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas > maxFeePerGas) maxPriorityFeePerGas = maxFeePerGas;
   const perGas = maxFeePerGas ?? gasPrice ?? 0n;
-  const worst = gas * perGas;
+  // On an OP Stack chain the L1 data fee is part of what the send burns (1.14.35).
+  let l1Fee: bigint;
+  try {
+    l1Fee = await l1DataFee(chainId, pub, { to, value: valueWei, data, gas, maxFeePerGas, maxPriorityFeePerGas, gasPrice });
+  } catch (e) {
+    throw new Error(
+      `Blocked by local guard: chain ${chainId} charges an L1 data fee on top of gas, and its fee oracle could not be read (${String((e as Error).message).split('\n')[0].slice(0, 200)}), ` +
+      `so the whole fee cannot be held to AGENTWALLET_MAX_FEE_NATIVE. Nothing was signed.`
+    );
+  }
+  const worst = gas * perGas + l1Fee;
   const feeCap = feeCapWei();
   if (worst > feeCap) {
     throw new Error(
-      `Blocked by local guard: the transaction could burn up to ${formatUnits(worst, 18)} native in fees (gas ${gas} x ${formatUnits(perGas, 9)} gwei), ` +
+      `Blocked by local guard: the transaction could burn up to ${formatUnits(worst, 18)} native in fees (gas ${gas} x ${formatUnits(perGas, 9)} gwei${l1Fee > 0n ? `, plus an L1 data fee of ${formatUnits(l1Fee, 18)}` : ''}), ` +
       `above AGENTWALLET_MAX_FEE_NATIVE (${formatUnits(feeCap, 18)}). A node answering an absurd fee or gas estimate is the usual cause; ` +
       `pass gas_limit / max_fee / priority_fee explicitly, or the operator can raise the cap.`
     );
@@ -1057,6 +1147,7 @@ async function localSendGuarded(
     gas: gas.toString(),
     max_fee_per_gas: (maxFeePerGas ?? gasPrice ?? 0n).toString(),
     worst_case_fee: formatUnits(worst, 18),
+    ...(OP_STACK_CHAINS.has(chainId) ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
   };
 }
 
@@ -1095,7 +1186,12 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
       perGas = legacy;
     } catch (e) { return refuse('fee_estimate (the node did not quote a fee, so a send would stop here too)', e); }
   }
-  const worst = gas * perGas;
+  // The L1 data fee of an OP Stack chain is part of the worst case, as on the send path (1.14.35).
+  let l1Fee: bigint;
+  try { l1Fee = await l1DataFee(chainId, pub, { to, value: valueWei, data: data && data !== '0x' ? data : undefined, gas, maxFeePerGas: perGas, maxPriorityFeePerGas: perGas }); } catch (e) {
+    return refuse('l1_data_fee (the chain charges an L1 data fee on top of gas and its fee oracle could not be read, so a send would stop here too)', e);
+  }
+  const worst = gas * perGas + l1Fee;
   const feeCap = feeCapWei();
   guards.fee_cap = worst > feeCap ? `would refuse: ${formatUnits(worst, 18)} > ${formatUnits(feeCap, 18)}` : 'ok';
   let balance: bigint;
@@ -1107,6 +1203,7 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
   return {
     ok: worst <= feeCap && covers, chain_id: chainId, from: account.address, to, value: valueWei.toString(), signed: false, broadcast: false,
     gas: gas.toString(), max_fee_per_gas: perGas.toString(), worst_case_fee: formatUnits(worst, 18), fee_cap: formatUnits(feeCap, 18),
+    ...(OP_STACK_CHAINS.has(chainId) ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
     native_balance: formatUnits(balance, 18), balance_covers_value_and_fee: covers,
     return_data: returnData.length > 2000 ? returnData.slice(0, 2000) + '…' : returnData, guards,
   };

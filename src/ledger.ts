@@ -124,6 +124,8 @@ export interface Limits {
   /** Every per_host entry that matches the spend's host (policy.perHostRules); each is checked against the sum over the hosts its own pattern matches. */
   hosts?: Array<{ pattern: string; daily?: string; monthly?: string; per_payment?: string }>;
   unpriced: 'refuse' | 'allow';
+  /** The operator wrote "refuse" in the policy file: it holds with or without a dollar limit (policy.unpricedRefusedByWord, 1.14.35). */
+  unpricedByWord?: boolean;
   /** A ceiling on how many live spends of one method may be written in an hour, counted under the lock with the write (the hourly auto-pay limit). */
   perHour?: { method: SpendMethod; max: number; name: string };
 }
@@ -419,10 +421,21 @@ export class Ledger {
         if (r) return { ok: false, reason: r };
       } else if (limits.unpriced === 'refuse' && (limits.usd || limits.hosts?.length)) {
         return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is the chain's own coin, which the dollar budget cannot price, and the policy has no native_budget.${input.chainId}; refused (add native_budget.${input.chainId} to the policy to count it, or set unpriced_spends to "allow" to let native spends through uncounted). Nothing was signed.` };
+      } else if (limits.unpricedByWord) {
+        // The word the operator wrote holds where no dollar limit stands
+        // (1.14.35). Until then it was asked only beside a budget or a
+        // matching per_host entry, so under "unpriced_spends refuse" and a
+        // native_budget for one chain, the coin of every other chain went
+        // out uncounted.
+        return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is the chain's own coin, which no dollar limit can price, the policy has no native_budget.${input.chainId}, and it sets unpriced_spends to "refuse"; refused (add native_budget.${input.chainId} to the policy to count it, or set unpriced_spends to "allow" to let native spends through uncounted). Nothing was signed.` };
       }
     } else if (input.usd === null) {
       if (limits.unpriced === 'refuse' && (limits.usd || limits.hosts?.length)) {
         return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is not a registry stablecoin, so the dollar budget cannot count it; refused (set unpriced_spends to "allow" in the policy to let such spends through uncounted).` };
+      }
+      if (limits.unpricedByWord) {
+        // The same for a token no dollar limit can price (1.14.35).
+        return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is not a registry stablecoin, so no dollar limit can price it, and the policy sets unpriced_spends to "refuse"; refused (set unpriced_spends to "allow" in the policy to let such spends through uncounted). Nothing was signed.` };
       }
     }
     // per_payment binds every spend that names the host, here, where every

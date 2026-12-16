@@ -86,10 +86,11 @@ import {
   resolveSolanaRpc,
   mintDecimalsStrict,
   splAccountRent,
+  solanaPaymentCapRefusal,
 } from './local-solana.js';
-import { localSimulate, envSwitch, SWITCH_ENV } from './local-wallet.js';
+import { localSimulate, envSwitch, SWITCH_ENV, localPaymentCapRefusal } from './local-wallet.js';
 import {
-  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, unpricedRule, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, unknownToolEntry, hostOf,
+  loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, deniedContractWord, unpricedRule, unpricedRefusedByWord, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, unknownToolEntry, hostOf,
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
 } from './policy.js';
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
@@ -144,6 +145,7 @@ function limitsFor(host: string | null): Limits {
     native: undefined, // filled per chain in reserveSpend
     hosts: host ? perHostRules(p, host) : [],
     unpriced: unpricedRule(p),
+    unpricedByWord: unpricedRefusedByWord(p),
   };
 }
 /** The hourly auto-pay ceiling as a ledger limit, so it is counted under the ledger's lock with the write (1.14.20). */
@@ -246,7 +248,7 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * wraps, so the argument words can be compared with recipients.deny (both
  * 1.14.20, reported privately 2026-12-01).
  */
-type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; scan?: string[]; wrapped?: string };
+type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; moves?: Array<{ asset: string; what: string }>; scan?: string[]; wrapped?: string };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
 const WRAPPED_NATIVE_SELECTORS = new Set(['d0e30db0', '2e1a7d4d']);
 
@@ -457,6 +459,106 @@ const ACCOUNT_WORDS: Record<string, AccountWord> = {
   '52bbbe29': { what: 'Balancer swap', index: 3, role: 'recipient of the swap' },                             // swap((bytes32,uint8,address,address,uint256,bytes),(address,bool,address,bool),uint256,uint256)
   '945bcec9': { what: 'Balancer batchSwap', index: 5, role: 'recipient of the swap' },                        // batchSwap(uint8,(bytes32,uint256,uint256,uint256,bytes)[],address[],(address,bool,address,bool),int256[],uint256)
 };
+/* The token a call in the table above takes from the wallet or draws out of
+   its position: what a supply, a repayment or a liquidity deposit spends, what
+   a borrow, a withdrawal or a liquidity removal pays out, and what a swap
+   sells. The table read the account such a call credits or pays and never
+   the token, so under assets.allow a token that could not be transferred or
+   approved still left through a listed pool: a Morpho borrow or a Compound
+   withdrawTo named it and only the receiver was looked at (1.14.35). The
+   token is now held to assets.allow as a transfer of it is. What a swap buys
+   is not read here: it is paid to the recipient the table already checks.
+   `words`: the argument words that hold a token. `read`: the tokens of a
+   shape that keeps them in an array or a packed path, decoded from the
+   arguments. A swap that sells the chain's coin names no token; its value is
+   a native spend like any other. */
+type MovedAssets = { words?: number[]; read?: (args: `0x${string}`) => string[] };
+const USER_BALANCE_SELECTOR_KEY = '0e8e3e84'; // Balancer manageUserBalance, read by userBalanceRecipients below as well
+const USER_BALANCE_PARAMS_FOR_ASSETS = [{ type: 'tuple[]', components: [{ type: 'uint8' }, { type: 'address' }, { type: 'uint256' }, { type: 'address' }, { type: 'address' }] }] as const;
+const ADDRESS_LIST_MAX = 64;
+const addressList = (v: unknown): string[] => {
+  const list = v as readonly string[];
+  if (list.length > ADDRESS_LIST_MAX) throw new Error('too many addresses');
+  return [...list];
+};
+/** The token a Uniswap V3 path starts or ends with. A path is 20 bytes of token, then 3 of fee and 20 of token for every hop. */
+function v3PathToken(path: unknown, end: 'first' | 'last'): string[] {
+  const hex = String(path).slice(2);
+  if (hex.length < 86 || (hex.length - 40) % 46 !== 0) throw new Error('malformed path');
+  return ['0x' + (end === 'first' ? hex.slice(0, 40) : hex.slice(-40))];
+}
+const V3_PATH_PARAMS = [{ type: 'tuple', components: [{ type: 'bytes' }, { type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }] }] as const;
+const V3_PATH_PARAMS_02 = [{ type: 'tuple', components: [{ type: 'bytes' }, { type: 'address' }, { type: 'uint256' }, { type: 'uint256' }] }] as const;
+const V2_SWAP_PARAMS = [{ type: 'uint256' }, { type: 'uint256' }, { type: 'address[]' }, { type: 'address' }, { type: 'uint256' }] as const;
+const V2_SWAP_PARAMS_02 = [{ type: 'uint256' }, { type: 'uint256' }, { type: 'address[]' }, { type: 'address' }] as const;
+const AAVE_FLASH_PARAMS = [{ type: 'address' }, { type: 'address[]' }, { type: 'uint256[]' }, { type: 'uint256[]' }, { type: 'address' }, { type: 'bytes' }, { type: 'uint16' }] as const;
+const BALANCER_POOL_PARAMS = [{ type: 'bytes32' }, { type: 'address' }, { type: 'address' }, { type: 'tuple', components: [{ type: 'address[]' }, { type: 'uint256[]' }, { type: 'bytes' }, { type: 'bool' }] }] as const;
+const BALANCER_SWAP_PARAMS = [{ type: 'tuple', components: [{ type: 'bytes32' }, { type: 'uint8' }, { type: 'address' }, { type: 'address' }, { type: 'uint256' }, { type: 'bytes' }] }, { type: 'tuple', components: [{ type: 'address' }, { type: 'bool' }, { type: 'address' }, { type: 'bool' }] }, { type: 'uint256' }, { type: 'uint256' }] as const;
+const BALANCER_BATCH_PARAMS = [{ type: 'uint8' }, { type: 'tuple[]', components: [{ type: 'bytes32' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }] }, { type: 'address[]' }, { type: 'tuple', components: [{ type: 'address' }, { type: 'bool' }, { type: 'address' }, { type: 'bool' }] }, { type: 'int256[]' }, { type: 'uint256' }] as const;
+const v3PathIn = (params: typeof V3_PATH_PARAMS | typeof V3_PATH_PARAMS_02, end: 'first' | 'last') => (args: `0x${string}`): string[] =>
+  v3PathToken(((decodeAbiParameters(params, args) as unknown as [readonly unknown[]])[0])[0], end);
+const v2PathIn = (params: typeof V2_SWAP_PARAMS | typeof V2_SWAP_PARAMS_02) => (args: `0x${string}`): string[] => {
+  const path = addressList((decodeAbiParameters(params, args) as readonly unknown[])[2]);
+  if (path.length < 2) throw new Error('malformed path');
+  return [path[0]];
+};
+const MOVED_ASSETS: Record<string, MovedAssets> = {
+  // Aave: the reserve supplied or repaid, and every reserve a flash loan draws.
+  '617ba037': { words: [0] }, e8eda9df: { words: [0] }, '02c205f0': { words: [0] }, '573ade81': { words: [0] }, ee3e210b: { words: [0] },
+  ab9c4b5d: { read: (args) => addressList((decodeAbiParameters(AAVE_FLASH_PARAMS, args) as readonly unknown[])[1]) },
+  // Morpho Blue: MarketParams opens with the loan token and the collateral token.
+  a99aad89: { words: [0] }, '20b76e81': { words: [0] }, '50d8cd4b': { words: [0] }, '5c2bea49': { words: [0] },
+  '238d6579': { words: [1] }, '8720316d': { words: [1] },
+  // Compound III: the asset follows the account or accounts.
+  c3b35a7e: { words: [1] }, '4232cd63': { words: [1] }, '439e2e45': { words: [1] },
+  '26441318': { words: [2] }, '90323177': { words: [2] }, c1ee2c18: { words: [2] },
+  // Uniswap V3 routers: tokenIn opens the single-hop struct; a path starts with it for an exact input and ends with it for an exact output.
+  '414bf389': { words: [0] }, db3e2198: { words: [0] }, '04e45aaf': { words: [0] }, '5023b4df': { words: [0] },
+  c04b8d59: { read: v3PathIn(V3_PATH_PARAMS, 'first') }, f28c0498: { read: v3PathIn(V3_PATH_PARAMS, 'last') },
+  b858183f: { read: v3PathIn(V3_PATH_PARAMS_02, 'first') }, '09b81346': { read: v3PathIn(V3_PATH_PARAMS_02, 'last') },
+  // V2 routers and the two V2 swaps of SwapRouter02: the path starts with the token sold.
+  '38ed1739': { read: v2PathIn(V2_SWAP_PARAMS) }, '8803dbee': { read: v2PathIn(V2_SWAP_PARAMS) }, '4a25d94a': { read: v2PathIn(V2_SWAP_PARAMS) },
+  '18cbafe5': { read: v2PathIn(V2_SWAP_PARAMS) }, '5c11d795': { read: v2PathIn(V2_SWAP_PARAMS) }, '791ac947': { read: v2PathIn(V2_SWAP_PARAMS) },
+  '472b43f3': { read: v2PathIn(V2_SWAP_PARAMS_02) }, '42712a67': { read: v2PathIn(V2_SWAP_PARAMS_02) },
+  // V2 liquidity: both tokens of a pair, or the one beside the chain's coin.
+  e8e33700: { words: [0, 1] }, baa2abde: { words: [0, 1] }, '2195995c': { words: [0, 1] },
+  f305d719: { words: [0] }, '02751cec': { words: [0] }, ded9382a: { words: [0] }, af2979eb: { words: [0] }, '5b0d5984': { words: [0] },
+  // V3 position mint: token0 and token1.
+  '88316456': { words: [0, 1] },
+  // Balancer V2 Vault: every asset of a join, an exit or a batch swap, and the asset a single swap sells. The zero address there is the chain's coin.
+  b95cac28: { read: (args) => addressList(((decodeAbiParameters(BALANCER_POOL_PARAMS, args) as readonly unknown[])[3] as readonly unknown[])[0]) },
+  '8bdb3913': { read: (args) => addressList(((decodeAbiParameters(BALANCER_POOL_PARAMS, args) as readonly unknown[])[3] as readonly unknown[])[0]) },
+  '52bbbe29': { read: (args) => [String(((decodeAbiParameters(BALANCER_SWAP_PARAMS, args) as readonly unknown[])[0] as readonly unknown[])[2])] },
+  '945bcec9': { read: (args) => addressList((decodeAbiParameters(BALANCER_BATCH_PARAMS, args) as readonly unknown[])[2]) },
+  [USER_BALANCE_SELECTOR_KEY]: { read: (args) => {
+    const ops = (decodeAbiParameters(USER_BALANCE_PARAMS_FOR_ASSETS, args) as unknown as [ReadonlyArray<ReadonlyArray<unknown>>])[0];
+    if (ops.length > ADDRESS_LIST_MAX) throw new Error('too many operations');
+    return ops.map(op => String(op[1]));
+  } },
+};
+
+/** The tokens a call takes from the wallet or draws out of its position, by MOVED_ASSETS; empty when the shape is not in the table. A call that cannot be decoded refuses. */
+function assetsMovedBy(call: string): Array<{ asset: string; what: string }> {
+  if (!/^0x[0-9a-fA-F]{8}/.test(call)) return [];
+  const selector = call.slice(2, 10).toLowerCase();
+  const layout = MOVED_ASSETS[selector];
+  if (!layout) return [];
+  const what = ACCOUNT_WORDS[selector]?.what ?? 'Balancer manageUserBalance';
+  let found: string[];
+  try {
+    found = layout.words
+      ? layout.words.map((i) => {
+        const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
+        if (w.length !== 64) throw new Error('truncated');
+        return '0x' + w.slice(24);
+      })
+      : layout.read!(('0x' + call.slice(10)) as `0x${string}`);
+  } catch {
+    throw new Error(`policy: calldata for ${what} could not be decoded, so the token it moves cannot be compared with assets.allow; refused rather than passed with the token unread. Nothing was signed.`);
+  }
+  return found.map(a => ({ asset: a.toLowerCase(), what }));
+}
+
 /* The multicall shapes that run a list of calls on the called contract itself,
    as the caller (OpenZeppelin Multicall, the Uniswap periphery variants). The
    policy reads the outer selector, so a call wrapped in one was never
@@ -743,12 +845,15 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
   // (1.14.20). Read only under a policy, where they are checked; without
   // one nothing changes.
   const credits: NonNullable<DescribedSend['credits']> = [];
+  const moves: NonNullable<DescribedSend['moves']> = [];
   const scan: string[] = [];
   if (POLICY.path && !isSolanaChain(chainId) && !isWrapped) {
     const wrapped = multicallCalls(data, to);
     scan.push(data, ...(wrapped ?? []));
     for (const call of wrapped ?? [data]) {
       credits.push(...accountsNamedBy(call, to));
+      // The token the call moves is read only where a list will be asked about it (1.14.35).
+      if (POL().assets?.allow) moves.push(...assetsMovedBy(call));
     }
   } else if (!POLICY.path && !isSolanaChain(chainId) && !unlimitedApprovalsAllowed()) {
     // Without a policy a batch is read for one thing only: the unlimited
@@ -756,7 +861,7 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     const grant = unlimitedGrantInMulticall(data, to, chainId);
     if (grant) return grant;
   }
-  return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(scan.length ? { scan } : {}) };
+  return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(moves.length ? { moves } : {}), ...(scan.length ? { scan } : {}) };
 }
 
 /** The ledger method a decoded send is recorded under, unless the caller named one. */
@@ -820,6 +925,19 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     for (const data of d.scan || []) {
       const denied = deniedCalldataWord(POL(), data);
       if (denied) throw new Error(`policy: the call to ${d.to} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${denied} as an argument, and the policy denies that address (recipients.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
+      // So is a contract the operator denied (1.14.35): a token in
+      // contracts.deny is refused as the asset of a transfer, and a listed
+      // pool asked to lend it, pay it out or route a swap through it named
+      // it in an argument nobody compared with the list.
+      const deniedContract = deniedContractWord(POL(), data, chainId);
+      if (deniedContract) throw new Error(`policy: the call to ${d.to} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${deniedContract} as an argument, and the policy denies that contract (contracts.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
+    }
+    // The token a listed protocol call takes from the wallet or pays out of
+    // its position is held to assets.allow, as a transfer of it is (1.14.35).
+    for (const m of d.moves || []) {
+      const coin = /^0x0{40}$/.test(m.asset); // Balancer writes the chain's coin as the zero address
+      const a = assetAllowed(POL(), chainId, coin ? '' : m.asset);
+      if (!a.ok) throw new Error(`policy: ${m.what} at ${d.to} on chain ${chainId} moves ${coin ? "the chain's coin" : m.asset}: ${a.reason} Nothing was signed.`);
     }
   }
 }
@@ -1471,9 +1589,18 @@ function boundHostData(v: unknown, depth: number): unknown {
  * because guessing is exactly what let a hostile endpoint inflate the cap.
  */
 const decimalsCache = new Map<string, number>();
+/**
+ * An address as a cache or reuse key: EVM hex in lower case, because its case
+ * carries no meaning, and Solana base58 exactly as written, because there a
+ * letter in the other case is another address. Until 1.14.35 both were
+ * lowered, so two Solana addresses that differed only in case shared one key.
+ */
+function addressKey(address: string): string {
+  return /^0x/i.test(address) ? address.toLowerCase() : address;
+}
 
 async function resolveTrustedDecimals(chainId: number, token: string): Promise<number> {
-  const key = `${chainId}:${token.toLowerCase()}`;
+  const key = `${chainId}:${addressKey(token)}`;
   const cached = decimalsCache.get(key);
   if (typeof cached === 'number') return cached;
 
@@ -1818,6 +1945,10 @@ const signedPayments = new Map<string, {
 }>();
 /** The requirement and extensions a v2 server sends are echoed inside the payment header; nothing larger than this is signed. */
 const MAX_PAYMENT_ECHO_BYTES = 32 * 1024;
+/** Does the record hold a header of this name, in any case? `lower` is the name in lower case. */
+function hasHeader(headers: Record<string, string>, lower: string): boolean {
+  return Object.keys(headers).some(k => k.toLowerCase() === lower);
+}
 /** A tools/call the client cancelled must not go on to sign: the SDK drops the result but leaves the handler running. */
 function assertNotCancelled(signal: AbortSignal | undefined, stage: string): void {
   if (signal?.aborted) throw new Error(`pay_x402 was cancelled by the client before ${stage}; nothing more was signed or sent.`);
@@ -2133,7 +2264,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.34',
+    version: '1.14.35',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3031,8 +3162,13 @@ tool(
     if (max_payment !== undefined && !/^\d+(\.\d+)?$/.test(String(max_payment).trim())) {
       throw new Error(`max_payment must be a decimal number of stablecoin units, got "${serverText(max_payment)}"; nothing was fetched.`);
     }
-    // Build request headers
-    const reqHeaders: Record<string, string> = { Accept: 'application/json' };
+    // Build request headers. The two defaults, Accept here and Content-Type
+    // below, are added only when the caller named neither in any case
+    // (1.14.35). They used to be set under their capitalised names first, so
+    // a caller's "accept" sat beside the default "Accept", fetch joined the
+    // two into "application/json, application/json", and the same purchase
+    // had a second key and a second authorization signed for it.
+    const reqHeaders: Record<string, string> = {};
     if (headersJson) {
       let parsed: unknown;
       try { parsed = JSON.parse(headersJson); } catch { parsed = null; }
@@ -3051,6 +3187,7 @@ tool(
       // A value fetch cannot send is refused here, by name, before any host is contacted.
       try { new Headers(reqHeaders); } catch (e) { throw new Error(`Invalid headers: ${printableText(String((e as Error)?.message ?? e)).slice(0, 200)}. Nothing was fetched.`); }
     }
+    if (!hasHeader(reqHeaders, 'accept')) reqHeaders.Accept = 'application/json';
 
     // A host the policy denies is never contacted at all, not even for the quote.
     {
@@ -3073,7 +3210,7 @@ tool(
     };
     if (reqBody && method !== 'GET' && method !== 'HEAD') {
       reqOptions.body = reqBody;
-      if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json';
+      if (!hasHeader(reqHeaders, 'content-type')) reqHeaders['Content-Type'] = 'application/json';
     }
 
     let initialRes: Response;
@@ -3212,7 +3349,12 @@ tool(
     // now a different requirement for the same resource, refused below while
     // the first authorization is live.
     const facilitatorKey = isUpto ? (facilitatorAddressOf(option) || '').toLowerCase() : '';
-    const cacheKey = [walletKey, chainId, tokenAddress.toLowerCase(), option.payTo.toLowerCase(), rawAmount, option.scheme, facilitatorKey, resourceTag].join('|');
+    // A Solana recipient or mint keeps its case in the key (1.14.35): lowered,
+    // a requirement that named another address differing only in case was
+    // taken for the one already paid, so it skipped the policy, the cap and
+    // the confirmation, and the first payment's hash was sent again with the
+    // new address reported as paid.
+    const cacheKey = [walletKey, chainId, addressKey(tokenAddress), addressKey(String(option.payTo)), rawAmount, option.scheme, facilitatorKey, resourceTag].join('|');
     for (const [k, v] of signedPayments) if (v.until <= Date.now()) signedPayments.delete(k);
     const alreadySigned = !fresh_authorization && (signedPayments.get(cacheKey)?.until ?? 0) > Date.now();
 
@@ -4014,7 +4156,7 @@ tool(
     prefer_chain: z.number().int().optional().describe('Preferred chain ID when several are offered'),
   },
   async ({ url, method, headers: headersJson, body: reqBody, prefer_chain }) => {
-    const reqHeaders: Record<string, string> = { Accept: 'application/json' };
+    const reqHeaders: Record<string, string> = {}; // the defaults give way to the caller's own spelling, as in pay_x402 (1.14.35)
     if (headersJson) {
       let parsed: unknown;
       try { parsed = JSON.parse(headersJson); } catch { parsed = null; }
@@ -4026,6 +4168,7 @@ tool(
         reqHeaders[k] = v;
       }
     }
+    if (!hasHeader(reqHeaders, 'accept')) reqHeaders.Accept = 'application/json';
     method = String(method || 'GET').trim().toUpperCase(); // as pay_x402 spells it (1.14.31)
     const host = hostOf(url);
     {
@@ -4034,7 +4177,7 @@ tool(
     }
     await assertPublicUrl(url);
     const opts: RequestInit = { method, headers: reqHeaders, signal: AbortSignal.timeout(30_000) };
-    if (reqBody && method !== 'GET' && method !== 'HEAD') { opts.body = reqBody; if (!reqHeaders['Content-Type']) reqHeaders['Content-Type'] = 'application/json'; }
+    if (reqBody && method !== 'GET' && method !== 'HEAD') { opts.body = reqBody; if (!hasHeader(reqHeaders, 'content-type')) reqHeaders['Content-Type'] = 'application/json'; }
     let res: Response;
     try {
       res = await safeFetch(url, opts, undefined, hostPolicyOnRedirect);
@@ -4095,6 +4238,23 @@ tool(
     const quoteLegacyReceipt = isLegacyAgentWalletAccept(option) && legacyReceiptAllowed(servedFrom, API_BASE, process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS);
     if (option.scheme !== 'upto' && !isSolanaChain(chainId) && tokenAddress && !quoteLegacyReceipt && !assetSupportsExact(chainId, tokenAddress)) {
       refusals.push(`${tokenLabel} on chain ${chainId} does not implement EIP-3009, so an "exact" x402 payment in it cannot settle and pay_x402 would sign nothing. The endpoint would need an "upto" option or a USDC requirement.`);
+    }
+    // Two refusals pay_x402 makes before it signs that the quote did not
+    // know (1.14.35): a requirement too large to echo into the payment
+    // header, and an amount above the local per-transaction cap for its
+    // asset. The quote answered would_pay for both.
+    const quoteEchoBytes = Buffer.byteLength(JSON.stringify({ accepted: option, resource: info.resource, extensions: info.extensions }));
+    if (quoteEchoBytes > MAX_PAYMENT_ECHO_BYTES) {
+      refusals.push(`The endpoint's payment requirement is ${quoteEchoBytes} bytes once echoed into the payment header; pay_x402 signs nothing above ${MAX_PAYMENT_ECHO_BYTES} bytes.`);
+    }
+    if (trustedDecimals !== null && refusals.length === 0) {
+      let localCap: string | null = null;
+      if (isSolanaChain(chainId)) {
+        if (isSolanaLocalMode()) localCap = solanaPaymentCapRefusal(tokenAddress, rawAmount, trustedDecimals);
+      } else if (isLocalMode()) {
+        localCap = await localPaymentCapRefusal(chainId, tokenAddress, String(option.payTo), rawAmount);
+      }
+      if (localCap) refusals.push(localCap);
     }
     const { cap } = effectiveAutopayCap(undefined);
     const appr = POL().approval;

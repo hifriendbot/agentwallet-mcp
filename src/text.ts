@@ -6,6 +6,7 @@
  * sequence renames the window, and a bidirectional override reorders what is
  * read. None of them belongs in a description, an error or a spreadsheet
  * cell, so they are taken out before the text goes anywhere a person reads.
+ * So are the characters that draw nothing at all (see invisible).
  */
 
 /**
@@ -24,15 +25,56 @@ function unprintable(c: number): boolean {
     || c === 0xfeff;
 }
 
+/**
+ * True for the characters that draw nothing and are not controls: the soft
+ * hyphen, the combining grapheme joiner, the Arabic letter mark, the Hangul
+ * and Khmer fillers, the Mongolian selectors, the zero-width space, joiners
+ * and direction marks (0x200b to 0x200f), the word joiner and the invisible
+ * operators (0x2060 to 0x206f), the variation selectors, the interlinear
+ * annotation marks, the shorthand and musical format controls, the whole of
+ * the tag block and its variation selectors (0xe0000 to 0xe0fff), and half of
+ * a surrogate pair standing alone. A person reading the text sees none of
+ * them, and a model reading it does: the tag block spells any ASCII text
+ * invisibly, and a run of variation selectors carries bytes. Until 1.14.35
+ * they passed, the tag block because the text was read one UTF-16 unit at a
+ * time and neither half of its pairs is a control. Taken as code point
+ * numbers, so this file holds none of the characters it removes.
+ */
+function invisible(c: number): boolean {
+  return c === 0xad
+    || c === 0x34f
+    || c === 0x61c
+    || c === 0x115f || c === 0x1160
+    || c === 0x17b4 || c === 0x17b5
+    || (c >= 0x180b && c <= 0x180f)
+    || (c >= 0x200b && c <= 0x200f)
+    || (c >= 0x2060 && c <= 0x2065)
+    || (c >= 0x206a && c <= 0x206f)
+    || c === 0x3164
+    || (c >= 0xd800 && c <= 0xdfff)
+    || (c >= 0xfe00 && c <= 0xfe0f)
+    || c === 0xffa0
+    || (c >= 0xfff9 && c <= 0xfffb)
+    || (c >= 0x1bca0 && c <= 0x1bca3)
+    || (c >= 0x1d173 && c <= 0x1d17a)
+    || (c >= 0xe0000 && c <= 0xe0fff);
+}
+
 function clean(s: string, keepLines: boolean, replacement: string): string {
   let out = '';
   let from = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (!unprintable(c)) continue;
-    if (keepLines && (c === 0x09 || c === 0x0a || c === 0x0d)) continue;
-    out += s.slice(from, i) + replacement;
-    from = i + 1;
+  // By code point, so a character outside the basic plane is judged whole.
+  for (let i = 0; i < s.length;) {
+    const c = s.codePointAt(i)!;
+    const width = c > 0xffff ? 2 : 1;
+    if (invisible(c)) {
+      out += s.slice(from, i); // nothing is put in its place: it took no room on the screen
+      from = i + width;
+    } else if (unprintable(c) && !(keepLines && (c === 0x09 || c === 0x0a || c === 0x0d))) {
+      out += s.slice(from, i) + replacement;
+      from = i + width;
+    }
+    i += width;
   }
   return from === 0 ? s : out + s.slice(from);
 }
