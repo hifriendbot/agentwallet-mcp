@@ -248,7 +248,7 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * wraps, so the argument words can be compared with recipients.deny (both
  * 1.14.20, reported privately 2026-12-01).
  */
-type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; moves?: Array<{ asset: string; what: string }>; scan?: string[]; wrapped?: string };
+type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; moves?: Array<{ asset: string; what: string; unnamed?: true }>; scan?: string[]; wrapped?: string };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
 const WRAPPED_NATIVE_SELECTORS = new Set(['d0e30db0', '2e1a7d4d']);
 
@@ -471,8 +471,22 @@ const ACCOUNT_WORDS: Record<string, AccountWord> = {
    `words`: the argument words that hold a token. `read`: the tokens of a
    shape that keeps them in an array or a packed path, decoded from the
    arguments. A swap that sells the chain's coin names no token; its value is
-   a native spend like any other. */
-type MovedAssets = { words?: number[]; read?: (args: `0x${string}`) => string[] };
+   a native spend like any other.
+   1.14.36 fills in the shapes of this family the table read an account from
+   and no token: the token a sweepToken pays out and the collateral a
+   buyCollateral buys (a word each), and the chain's coin where a call pays
+   it out with no value of its own (`native`: unwrapWETH9, and the coin leg
+   of the V2 removeLiquidityETH calls, which the list for the token beside it
+   never covered). Three shapes move a token their calldata does not name:
+   an ERC-4626 deposit or mint takes the vault's underlying, a V3 position
+   collect or increaseLiquidity moves the position's two tokens, and a
+   Compound III buyCollateral pays in the market's base asset. `self` holds
+   each to the list by the contract that does name it, the one called: the
+   vault, the position manager, the market. That is the entry a redemption
+   from the same vault has always needed, since a vault is its own share
+   token, so the operator says once that the contract's token may move.
+   `what` labels a shape that names no account and so has no entry above. */
+type MovedAssets = { words?: number[]; read?: (args: `0x${string}`) => string[]; native?: true; self?: true; what?: string };
 const USER_BALANCE_SELECTOR_KEY = '0e8e3e84'; // Balancer manageUserBalance, read by userBalanceRecipients below as well
 const USER_BALANCE_PARAMS_FOR_ASSETS = [{ type: 'tuple[]', components: [{ type: 'uint8' }, { type: 'address' }, { type: 'uint256' }, { type: 'address' }, { type: 'address' }] }] as const;
 const ADDRESS_LIST_MAX = 64;
@@ -512,6 +526,13 @@ const MOVED_ASSETS: Record<string, MovedAssets> = {
   // Compound III: the asset follows the account or accounts.
   c3b35a7e: { words: [1] }, '4232cd63': { words: [1] }, '439e2e45': { words: [1] },
   '26441318': { words: [2] }, '90323177': { words: [2] }, c1ee2c18: { words: [2] },
+  // The two-argument forms name no account, only the asset (1.14.36).
+  f2b9fdb8: { words: [0], what: 'Compound supply' },     // supply(address,uint256)
+  f3fef3a3: { words: [0], what: 'Compound withdraw' },   // withdraw(address,uint256)
+  // buyCollateral: the collateral bought, and the market whose base asset pays for it (1.14.36).
+  e4e6e779: { words: [0], self: true },
+  // ERC-4626 deposit and mint take the vault's underlying, which the calldata does not name (1.14.36).
+  '6e553f65': { self: true }, '94bf804d': { self: true },
   // Uniswap V3 routers: tokenIn opens the single-hop struct; a path starts with it for an exact input and ends with it for an exact output.
   '414bf389': { words: [0] }, db3e2198: { words: [0] }, '04e45aaf': { words: [0] }, '5023b4df': { words: [0] },
   c04b8d59: { read: v3PathIn(V3_PATH_PARAMS, 'first') }, f28c0498: { read: v3PathIn(V3_PATH_PARAMS, 'last') },
@@ -522,9 +543,18 @@ const MOVED_ASSETS: Record<string, MovedAssets> = {
   '472b43f3': { read: v2PathIn(V2_SWAP_PARAMS_02) }, '42712a67': { read: v2PathIn(V2_SWAP_PARAMS_02) },
   // V2 liquidity: both tokens of a pair, or the one beside the chain's coin.
   e8e33700: { words: [0, 1] }, baa2abde: { words: [0, 1] }, '2195995c': { words: [0, 1] },
-  f305d719: { words: [0] }, '02751cec': { words: [0] }, ded9382a: { words: [0] }, af2979eb: { words: [0] }, '5b0d5984': { words: [0] },
+  // A removal that pays the chain's coin beside the token moves both (1.14.36).
+  f305d719: { words: [0] }, '02751cec': { words: [0], native: true }, ded9382a: { words: [0], native: true }, af2979eb: { words: [0], native: true }, '5b0d5984': { words: [0], native: true },
   // V3 position mint: token0 and token1.
   '88316456': { words: [0, 1] },
+  // collect and increaseLiquidity name a position and no token (1.14.36).
+  fc6f7865: { self: true },
+  '219f5d17': { self: true, what: 'Uniswap V3 position increaseLiquidity' },   // increaseLiquidity((uint256,uint256,uint256,uint256,uint256,uint256))
+  // The periphery payments: the token swept, and the coin an unwrap pays out (1.14.36).
+  df2ab5bb: { words: [0] }, e0e189a0: { words: [0] },
+  e90a182f: { words: [0], what: 'Uniswap sweepToken' },      // sweepToken(address,uint256), paid to the caller
+  '49404b7c': { native: true }, '9b2c0a37': { native: true },
+  '49616997': { native: true, what: 'Uniswap unwrapWETH9' }, // unwrapWETH9(uint256), paid to the caller
   // Balancer V2 Vault: every asset of a join, an exit or a batch swap, and the asset a single swap sells. The zero address there is the chain's coin.
   b95cac28: { read: (args) => addressList(((decodeAbiParameters(BALANCER_POOL_PARAMS, args) as readonly unknown[])[3] as readonly unknown[])[0]) },
   '8bdb3913': { read: (args) => addressList(((decodeAbiParameters(BALANCER_POOL_PARAMS, args) as readonly unknown[])[3] as readonly unknown[])[0]) },
@@ -537,26 +567,33 @@ const MOVED_ASSETS: Record<string, MovedAssets> = {
   } },
 };
 
-/** The tokens a call takes from the wallet or draws out of its position, by MOVED_ASSETS; empty when the shape is not in the table. A call that cannot be decoded refuses. */
-function assetsMovedBy(call: string): Array<{ asset: string; what: string }> {
+/** The chain's coin as a moved asset: the zero address, which is how Balancer writes it and how assertSendTarget reads it. */
+const MOVED_COIN = '0x' + '0'.repeat(40);
+/** The tokens a call takes from the wallet or draws out of its position, by MOVED_ASSETS; empty when the shape is not in the table. `to` is the contract called. A call that cannot be decoded refuses. */
+function assetsMovedBy(call: string, to: string): Array<{ asset: string; what: string; unnamed?: true }> {
   if (!/^0x[0-9a-fA-F]{8}/.test(call)) return [];
   const selector = call.slice(2, 10).toLowerCase();
   const layout = MOVED_ASSETS[selector];
   if (!layout) return [];
-  const what = ACCOUNT_WORDS[selector]?.what ?? 'Balancer manageUserBalance';
-  let found: string[];
+  const what = layout.what ?? ACCOUNT_WORDS[selector]?.what ?? 'Balancer manageUserBalance';
+  let found: string[] = [];
   try {
-    found = layout.words
-      ? layout.words.map((i) => {
+    if (layout.words) {
+      found = layout.words.map((i) => {
         const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
         if (w.length !== 64) throw new Error('truncated');
         return '0x' + w.slice(24);
-      })
-      : layout.read!(('0x' + call.slice(10)) as `0x${string}`);
+      });
+    } else if (layout.read) {
+      found = layout.read(('0x' + call.slice(10)) as `0x${string}`);
+    }
   } catch {
     throw new Error(`policy: calldata for ${what} could not be decoded, so the token it moves cannot be compared with assets.allow; refused rather than passed with the token unread. Nothing was signed.`);
   }
-  return found.map(a => ({ asset: a.toLowerCase(), what }));
+  const out: Array<{ asset: string; what: string; unnamed?: true }> = found.map(a => ({ asset: a.toLowerCase(), what }));
+  if (layout.native) out.push({ asset: MOVED_COIN, what });
+  if (layout.self) out.push({ asset: to.toLowerCase(), what, unnamed: true });
+  return out;
 }
 
 /* The multicall shapes that run a list of calls on the called contract itself,
@@ -840,6 +877,12 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
 function describeUnpriced(data: string, to: string, value: string, chainId: number): DescribedSend {
   const selector = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(0, 10).toLowerCase() : data.slice(0, 10);
   const isWrapped = to.toLowerCase() === wrappedNativeAddress(chainId) && WRAPPED_NATIVE_SELECTORS.has(selector.slice(2));
+  // withdraw(uint256) on the chain's wrapped coin: a short amount word is
+  // refused here as it is by the local guard and for every priced shape.
+  // Until 1.14.36 a hosted send passed it on, and a contract that pads a
+  // short word with zeros reads another amount than the one written.
+  const isUnwrap = isWrapped && selector === '0x2e1a7d4d';
+  if (isUnwrap && data.length < 10 + 64) throw new Error(`calldata for the unwrap of the wrapped coin is truncated (the amount has ${Math.max(0, data.length - 10) / 2} bytes, expected 32); refused rather than sent with an amount the contract would read differently. Nothing was signed.`);
   // The accounts the call credits or pays, and the calldata to compare with
   // recipients.deny: the call itself, or each call a multicall wraps
   // (1.14.20). Read only under a policy, where they are checked; without
@@ -853,8 +896,13 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     for (const call of wrapped ?? [data]) {
       credits.push(...accountsNamedBy(call, to));
       // The token the call moves is read only where a list will be asked about it (1.14.35).
-      if (POL().assets?.allow) moves.push(...assetsMovedBy(call));
+      if (POL().assets?.allow) moves.push(...assetsMovedBy(call, to));
     }
+  } else if (POLICY.path && isUnwrap && POL().assets?.allow) {
+    // An unwrap takes the wrapped coin from the wallet. Nothing leaves the
+    // wallet, so nothing is reserved, but the token it takes is held to
+    // assets.allow as a transfer of it is (1.14.36).
+    moves.push({ asset: to.toLowerCase(), what: 'unwrap of the wrapped coin' });
   } else if (!POLICY.path && !isSolanaChain(chainId) && !unlimitedApprovalsAllowed()) {
     // Without a policy a batch is read for one thing only: the unlimited
     // grant that is refused by default when sent on its own (1.14.23).
@@ -937,7 +985,11 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     for (const m of d.moves || []) {
       const coin = /^0x0{40}$/.test(m.asset); // Balancer writes the chain's coin as the zero address
       const a = assetAllowed(POL(), chainId, coin ? '' : m.asset);
-      if (!a.ok) throw new Error(`policy: ${m.what} at ${d.to} on chain ${chainId} moves ${coin ? "the chain's coin" : m.asset}: ${a.reason} Nothing was signed.`);
+      if (a.ok) continue;
+      // A shape that moves a token its calldata does not name is held to the
+      // list by the contract that names it (1.14.36; see MOVED_ASSETS).
+      if (m.unnamed) throw new Error(`policy: ${m.what} at ${d.to} on chain ${chainId} moves a token the calldata does not name, so it is held to assets.allow by the contract itself, as a redemption from a vault is: ${a.reason} Only the operator can add it. Nothing was signed.`);
+      throw new Error(`policy: ${m.what} at ${d.to} on chain ${chainId} moves ${coin ? "the chain's coin" : m.asset}: ${a.reason} Nothing was signed.`);
     }
   }
 }
@@ -2264,7 +2316,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.35',
+    version: '1.14.36',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3471,6 +3523,7 @@ tool(
           error: `Payment of ${amount} ${tokenLabel} exceeds the ${effectiveMax} cap (from ${capSource}).` +
             (max_payment ? '' : ' No max_payment was provided, so the default cap was applied.') +
             (anyLocalMode() ? ' Local mode has no approval channel unless the policy sets approval.max (the human at the client is then asked through elicitation); the caps are the operator\'s and only the operator can change them. Do not edit the environment or config to raise them.'
+              : !willSign ? ' An emailed approval cannot cover it: this is a broadcast transfer (native coin, Solana, or an AgentWallet receipt paywall), which the hosted signer does not bind to an approval. The cap is the operator\'s to change.'
                             : ' Pass request_approval=true to email the wallet owner for a one-time approval; the cap itself is the operator\'s to change.'),
         });
       }
@@ -4236,6 +4289,8 @@ tool(
     // until 1.14.32. The receipt flow of AgentWallet's own paywalls is the
     // one exception there, and here.
     const quoteLegacyReceipt = isLegacyAgentWalletAccept(option) && legacyReceiptAllowed(servedFrom, API_BASE, process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS);
+    // What pay_x402 calls willSign: a signed authorization, not a broadcast transfer.
+    const quoteWillSign = option.scheme === 'upto' || (!isSolanaChain(chainId) && Boolean(tokenAddress) && !quoteLegacyReceipt);
     if (option.scheme !== 'upto' && !isSolanaChain(chainId) && tokenAddress && !quoteLegacyReceipt && !assetSupportsExact(chainId, tokenAddress)) {
       refusals.push(`${tokenLabel} on chain ${chainId} does not implement EIP-3009, so an "exact" x402 payment in it cannot settle and pay_x402 would sign nothing. The endpoint would need an "upto" option or a USDC requirement.`);
     }
@@ -4265,6 +4320,11 @@ tool(
       const a18 = rawToUnits(rawAmount, trustedDecimals);
       if (!withinCap) {
         if (anyLocalMode() && appr?.max && a18 <= policyUnits(appr.max)) human = `above the cap of ${cap}; the policy lets the human at the client admit it (up to ${appr.max}) through elicitation`;
+        // An emailed approval covers a signed authorization only. For a
+        // broadcast payment (the chain's coin, Solana, an AgentWallet receipt
+        // paywall) pay_x402 refuses above the cap whatever is approved, and
+        // until 1.14.36 the quote still named the approval as the way through.
+        else if (!anyLocalMode() && !quoteWillSign) refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY), and an emailed approval cannot cover it: this is a broadcast transfer (native coin, Solana, or an AgentWallet receipt paywall), which the hosted signer does not bind to an approval.`);
         else if (!anyLocalMode()) human = `above the cap of ${cap}; a hosted wallet can email its owner for approval (request_approval)`;
         else refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY) and no policy approval.max admits it.`);
       } else if (appr?.above && usdOf(chainId, tokenAddress, rawAmount, trustedDecimals) === null) {
@@ -4290,6 +4350,8 @@ tool(
       requires_human_approval: human,
       amount, token: tokenLabel, token_address: tokenAddress || null, scheme: serverText(option.scheme), network: serverText(option.network), chain_id: chainId, pay_to: serverText(option.payTo),
       amount_is_maximum: option.scheme === 'upto', per_payment_cap: cap, within_cap: withinCap,
+      // The quote names no wallet, so it cannot read an allowance (1.14.36: said plainly, where it used to say nothing).
+      ...(option.scheme === 'upto' ? { needs_permit2_allowance: `An "upto" payment settles through Permit2, so the paying wallet must have approved ${tokenLabel} to Permit2 for at least this maximum. quote_x402 names no wallet and does not read the allowance; pay_x402 does, and answers permit2_approval_needed when it is missing${envSwitch('AGENTWALLET_PERMIT2_AUTO_APPROVE', false) ? ' (the operator set AGENTWALLET_PERMIT2_AUTO_APPROVE, which covers registry stablecoins)' : ''}.` } : {}),
       budgets: budgetReport(POL().budget, LEDGER.spentUsd()),
       description: serverText(option.description), offered, server_text_is_untrusted: true,
       nothing_signed: true,

@@ -15,6 +15,7 @@
  * mismatch and refuse.
  */
 import { wrappedNativeAddress } from './wrapped-native.js';
+import { canonicalHost } from './policy.js';
 
 export interface X402AcceptLike {
   maxAmountRequired: string;
@@ -508,7 +509,13 @@ function canonicalPath(pathname: string): string {
  * authorization per spelling (reported privately 2026-12-02, 1.14.21).
  */
 function canonicalOrigin(u: URL): string {
-  const host = u.hostname.startsWith('[') ? u.hostname : u.hostname.replace(/\.+$/, '');
+  // The host as the policy compares it (canonicalHost): without trailing
+  // dots, and an IPv6 address that only wraps an IPv4 one is that IPv4
+  // address. The lists and the per-host sums have read it that way since
+  // 1.14.35 while this key kept the two spellings apart, so
+  // https://[::ffff:203.0.113.7]/pay was a second resource to the
+  // one-live-authorization guard and to an approval's URL (until 1.14.36).
+  const host = canonicalHost(u.hostname);
   return `${u.protocol}//${host}${u.port ? ':' + u.port : ''}`;
 }
 

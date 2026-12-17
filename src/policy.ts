@@ -168,10 +168,79 @@ export interface LoadedPolicy {
 /** An empty policy: nothing bounded beyond the environment caps. */
 export const EMPTY: LoadedPolicy = { policy: { version: 1 }, path: null, hash: null, ledgerPath: null };
 
+/**
+ * The first key written twice in one object of a JSON text, as a field path,
+ * or null. JSON.parse keeps the last of two equal keys and says nothing, so a
+ * policy with "budget" or "recipients" written twice loaded with the second
+ * alone: the deny list or the ceiling written first was gone, and
+ * spend_policy reported a clean load (until 1.14.36). Keys are compared as
+ * JSON reads them, so an escaped spelling of a key is the same key. The text
+ * has already parsed when this runs, so it only has to follow valid JSON.
+ */
+export function duplicateJsonKey(text: string): string | null {
+  let i = 0;
+  const ws = (): void => { while (i < text.length && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) i++; };
+  const str = (): string => {
+    const start = i;
+    i++;
+    while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
+    i++;
+    return JSON.parse(text.slice(start, i)) as string;
+  };
+  const value = (path: string, depth: number): string | null => {
+    if (depth > 64) throw new Error('nested too deeply');
+    ws();
+    const c = text[i];
+    if (c === '{') {
+      i++;
+      ws();
+      if (text[i] === '}') { i++; return null; }
+      const seen = new Set<string>();
+      for (;;) {
+        ws();
+        const key = str();
+        const here = path ? `${path}.${key}` : key;
+        if (seen.has(key)) return here;
+        seen.add(key);
+        ws();
+        i++; // the colon
+        const inner = value(here, depth + 1);
+        if (inner !== null) return inner;
+        ws();
+        if (text[i] === ',') { i++; continue; }
+        i++; // the closing brace
+        return null;
+      }
+    }
+    if (c === '[') {
+      i++;
+      ws();
+      if (text[i] === ']') { i++; return null; }
+      for (let n = 0; ; n++) {
+        const inner = value(`${path}[${n}]`, depth + 1);
+        if (inner !== null) return inner;
+        ws();
+        if (text[i] === ',') { i++; continue; }
+        i++; // the closing bracket
+        return null;
+      }
+    }
+    if (c === '"') { str(); return null; }
+    while (i < text.length && !/[,\]}\s]/.test(text[i])) i++; // a number, true, false or null
+    return null;
+  };
+  return value('', 0);
+}
+
 /** Parse a policy document. Throws with the field path on any mistake; an unknown key is a mistake (a misspelled budget must not run unbounded). */
 export function parsePolicy(text: string): Policy {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (e) { throw new Error(`policy is not JSON: ${(e as Error).message}`); }
+  // A key written twice stops the server, like any other mistake that would
+  // leave a limit unenforced while the file reads as if it were set (1.14.36).
+  let repeated: string | null;
+  try { repeated = duplicateJsonKey(text); } catch (e) { throw new Error(`policy could not be checked for a key written twice (${(e as Error).message}); refused rather than loaded unchecked.`); }
+  if (repeated !== null) throw new Error(`policy field ${repeated}: this key is written twice. JSON keeps only the last of two equal keys, so the first would be dropped without a word; write it once.`);
   const r = PolicySchema.safeParse(raw);
   if (!r.success) {
     const first = r.error.issues[0];
