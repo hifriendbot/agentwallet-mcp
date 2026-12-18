@@ -219,9 +219,15 @@ const okOtherUnderDeny = await one(send(POOL, INFLOWS[2][2](OTHER)), denyOnly);
 const unlisted = await one(send(UNLISTED, INFLOWS[2][2](WALLET)), allowOnly);
 const simOk = await one(simulate(POOL, INFLOWS[2][2](WALLET)), allowOnly);
 
-check('every shape goes out when the credited account is the allowed one', () => {
-  for (const [name, r] of okSelf) assert.match(rawText(byId(r)), /tx_hash/, `${name}: ${rawText(byId(r))}`);
-  assert.equal(sendsAfterSelf - sendsAfterRefused, ALL.length);
+// Since 1.14.37 a manager grant is refused under a policy whoever it names; every other shape goes out.
+const isGrant = (name) => /setAuthorization\(authorized, true\)|allow\(manager, true\)/.test(name);
+check('every shape but a manager grant goes out when the credited account is the allowed one', () => {
+  for (const [name, r] of okSelf) {
+    if (isGrant(name)) assert.match(rawText(byId(r)), /standing grant/, `${name}: ${rawText(byId(r))}`);
+    else assert.match(rawText(byId(r)), /tx_hash/, `${name}: ${rawText(byId(r))}`);
+  }
+  assert.equal(okSelf.filter(([name]) => isGrant(name)).length, 2);
+  assert.equal(sendsAfterSelf - sendsAfterRefused, ALL.length - 2);
 });
 check('those calls reserve nothing: the approval they draw on was counted when it was granted', () => {
   assert.equal(ledgerAfterSelf, 0);

@@ -47,6 +47,7 @@ import {
   parseAutopayAssets,
   assetSupportsExact,
   approvalResourceUrl,
+  approvalUrlStorable,
 } from './x402-payment.js';
 import { createHash } from 'node:crypto';
 import {
@@ -96,6 +97,7 @@ import {
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
 import { markMaybeLive, isMaybeLive, carryMaybeLive, connectionNeverMade } from './maybe-live.js';
 import { discover } from './discovery.js';
+import { runToolCall, toolCallSignal, assertToolCallLive } from './cancel.js';
 
 /* `agentwallet-mcp encrypt-keyfile <in> <out>` runs the keyfile tool instead of the server. */
 if (process.argv[2] === 'encrypt-keyfile') {
@@ -248,7 +250,7 @@ function usdOf(chainId: number, asset: string, raw: string, decimals: number): s
  * wraps, so the argument words can be compared with recipients.deny (both
  * 1.14.20, reported privately 2026-12-01).
  */
-type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string }>; moves?: Array<{ asset: string; what: string; unnamed?: true }>; scan?: string[]; wrapped?: string };
+type DescribedSend = { kind: 'native' | 'token' | 'approval' | 'spl' | 'contract'; to: string; asset: string; raw: string; decimals: number; unbounded?: boolean; carried?: { raw: string; to: string; rent?: true }; unknown?: string; called?: string; calledAs?: string; credits?: Array<{ account: string; what: string; role: string; grant?: true }>; moves?: Array<{ asset: string; what: string; unnamed?: true }>; scan?: string[]; wrapped?: string };
 /** WETH9 deposit() and withdraw(uint256): known shapes when aimed at the chain's own wrapped-native contract (wrap_eth, unwrap_eth). */
 const WRAPPED_NATIVE_SELECTORS = new Set(['d0e30db0', '2e1a7d4d']);
 
@@ -358,7 +360,13 @@ const PERMIT2_OTHER: Record<string, string> = {
    The word is now checked as a recipient. Morpho Blue is here because its
    borrow and withdraw calls pay a receiver with no approval behind them, and
    setAuthorization hands every position to a manager (`grantIndex`: the bool
-   that says grant or revoke; a revocation is not checked). The struct
+   that says grant or revoke; a revocation is not checked). A grant has no
+   amount and covers whatever the wallet holds there now and later, so it is
+   what an operator grant is on a token: until 1.14.37 it was held to the
+   recipient lists alone, and under a policy with no recipients.allow, or to
+   an address on it, a standing grant over every position went out with
+   nothing reserved while setApprovalForAll to the same address was refused.
+   Under a policy a grant is now refused whoever it names. The struct
    MarketParams is five static words, so it is inlined before the arguments.
    This table is not a list of every protocol: for a shape that is not here,
    listing the contract vouches for the whole call.
@@ -632,8 +640,8 @@ function userBalanceRecipients(call: string): Array<{ account: string; what: str
   return ops.map((op) => ({ account: String(op[4]).toLowerCase(), what, role: 'recipient of a user-balance operation' }));
 }
 
-/** The accounts a call names, by ACCOUNT_WORDS; empty when the shape is not in the table, the call takes a grant away, or the word means the caller. `to` is the contract called. A short word refuses. */
-function accountsNamedBy(call: string, to: string): Array<{ account: string; what: string; role: string }> {
+/** The accounts a call names, by ACCOUNT_WORDS; empty when the shape is not in the table, the call takes a grant away, or the word means the caller. `to` is the contract called. A short word refuses. `grant` marks the account a manager grant names (1.14.37). */
+function accountsNamedBy(call: string, to: string): Array<{ account: string; what: string; role: string; grant?: true }> {
   if (/^0x[0-9a-fA-F]{8}/.test(call) && call.slice(2, 10).toLowerCase() === USER_BALANCE_SELECTOR) return userBalanceRecipients(call);
   const layout = /^0x[0-9a-fA-F]{8}/.test(call) ? ACCOUNT_WORDS[call.slice(2, 10).toLowerCase()] : undefined;
   if (!layout) return [];
@@ -644,13 +652,14 @@ function accountsNamedBy(call: string, to: string): Array<{ account: string; wha
   };
   if (layout.grantIndex !== undefined && BigInt('0x' + wordAt(layout.grantIndex)) === 0n) return [];
   if (layout.head && BigInt('0x' + wordAt(0)) !== 32n) throw new Error(`policy: calldata for ${layout.what} does not use the standard encoding (its first word is not the offset 32), so the recipient it names cannot be read; refused. Nothing was signed.`);
-  const out: Array<{ account: string; what: string; role: string }> = [];
+  const grant = layout.grantIndex !== undefined ? { grant: true as const } : {}; // the flag was read above and is set
+  const out: Array<{ account: string; what: string; role: string; grant?: true }> = [];
   for (const { index, role } of [{ index: layout.index, role: layout.role }, ...(layout.second ? [layout.second] : [])]) {
     const address = wordAt(index).slice(24).toLowerCase();
     const n = BigInt('0x' + address);
     if (layout.self && n === 1n) continue; // the caller: the wallet itself
     if ((layout.self && n === 2n) || (layout.zeroSelf && n === 0n)) out.push({ account: to.toLowerCase(), what: layout.what, role: `${role} (the word means the called contract itself, which holds the proceeds for whoever sweeps them)` });
-    else out.push({ account: '0x' + address, what: layout.what, role });
+    else out.push({ account: '0x' + address, what: layout.what, role, ...grant });
   }
   return out;
 }
@@ -967,6 +976,13 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     for (const c of d.credits || []) {
       const r = recipientAllowed(POL(), c.account);
       if (!r.ok) throw new Error(`policy: ${c.what} at ${d.to} on chain ${chainId} names ${c.account} as the ${c.role}: ${r.reason} Nothing was signed.`);
+      // A manager grant is a standing grant with no amount (1.14.37): no
+      // budget can count it, so it is refused as an operator grant and an
+      // unlimited approval are, whoever it names. Taking one away passes.
+      if (c.grant) throw new Error(
+        `policy: ${c.what} at ${d.to} on chain ${chainId} would make ${c.account} the ${c.role}: a standing grant with no amount, over whatever the wallet holds there now and later, which no budget can count. ` +
+        `Under a spend policy it is refused, as an operator grant and an unlimited approval are. Taking a grant away still passes. Nothing was signed.`
+      );
     }
     // An address the operator denied, as an argument word of a call the
     // policy cannot read, is refused on sight (1.14.20).
@@ -1380,6 +1396,8 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
   const signsTx = m !== null && (m[2] === 'send' || typeof body?.message !== 'string');
   let reservedChain: number | null = null;
   let local: LocalContext | undefined;
+  // A call the client has cancelled goes no further than its reads (1.14.37).
+  if (method === 'POST' && m) assertToolCallLive('anything was reserved or signed');
   if (method === 'POST' && m && body && signsTx) {
     const chainId = localChainId(body, new URLSearchParams(path.split('?')[1] || ''));
     // The custodian must execute on the chain the policy priced. A body with
@@ -1407,6 +1425,11 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     }
   }
   try {
+    // Asked again here: the decode and the reservation above wait on the node
+    // (decimals, a token account), and a cancellation that arrived meanwhile
+    // stops the call before the signer is reached. The throw is inside this
+    // try, so what was reserved is voided: nothing left the process.
+    if (method === 'POST' && m) assertToolCallLive('the request reached the signer');
     const out = await apiInner(path, method, body, extraHeaders, local);
     // A custodian that answers with a chain other than the one it was asked
     // for executed somewhere the ledger did not count; the line cannot be
@@ -2202,7 +2225,20 @@ function tool<S extends z.ZodRawShape>(name: string, description: string, shape:
   // The policy's tool list decides what exists: a payer-only deployment exposes
   // a handful of tools and the model never sees the rest.
   if (!ALWAYS_REGISTERED.has(name) && !toolAllowed(POL(), name)) { toolsHidden.push(name); return null; }
-  const wrapped = async (args: unknown, extra: unknown) => { try { return await cb(args as z.infer<z.ZodObject<S>>, extra); } catch (e) { throw boundedError(e); } };
+  // Every tool runs with its call's cancellation signal in reach (1.14.37):
+  // a call the client has cancelled is not started, and api() and the local
+  // signers ask again before anything is reserved or signed. Until then only
+  // pay_x402 looked, and a transfer still in its reads went out after the
+  // client had called it off, with the hash returned to nobody.
+  const wrapped = async (args: unknown, extra: unknown) => {
+    const signal = (extra as { signal?: AbortSignal } | undefined)?.signal;
+    try {
+      return await runToolCall(name, signal, async () => {
+        assertToolCallLive('it started');
+        return await cb(args as z.infer<z.ZodObject<S>>, extra);
+      });
+    } catch (e) { throw boundedError(e); }
+  };
   return server.registerTool(name, { description, inputSchema: z.object(shape).strict() }, wrapped as never);
 }
 
@@ -2220,7 +2256,7 @@ async function askHuman(lines: string[], timeoutMs: number): Promise<'accept' | 
       // Each line is one printable line, whatever was interpolated into it (1.14.29).
       message: lines.map(printableLine).join('\n'),
       requestedSchema: { type: 'object', properties: { approve: { type: 'boolean', title: 'Approve this payment', description: 'true signs it, false refuses it' } }, required: ['approve'] },
-    }, { timeout: timeoutMs });
+    }, { timeout: timeoutMs, signal: toolCallSignal() }); // a cancelled call stops waiting for the human (1.14.37)
   } catch (e) {
     console.error(`[agentwallet] elicitation failed: ${(e as Error).message.split('\n')[0]}`);
     return 'cancel';
@@ -2316,7 +2352,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.36',
+    version: '1.14.37',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3505,6 +3541,15 @@ tool(
         }
         approvalUsed = String(approval_id);
       } else if (wantApproval && !anyLocalMode() && willSign) {
+        // An approval is held to its URL by the record the server keeps. A
+        // path that record would not keep as written gets no approval at
+        // all, rather than one that names another path (1.14.37).
+        if (!approvalUrlStorable(url)) {
+          return jsonResponse({
+            ...overCap,
+            error: `Payment of ${amount} ${tokenLabel} exceeds the ${effectiveMax} cap (from ${capSource}), and an emailed approval cannot cover it: the path of this URL holds a character the approval record does not keep (an escaped line break, for one), so an approval could not be held to this URL. No approval was requested. The cap is the operator's to change.`,
+          });
+        }
         const created = (await api('/approvals', 'POST', {
           wallet_id, chain_id: chainId, scheme: option.scheme, asset: tokenAddress, pay_to: option.payTo, value: rawAmount,
           amount_human: amount, token_name: tokenLabel, url: approvalResourceUrl(url),
@@ -4455,7 +4500,7 @@ tool(
   'simulate_transaction',
   'Dry-run an EVM transaction with nothing signed: the local guards (native cap, token cap, fee cap), the spend policy, the node\'s gas ' +
     'estimate (which fails when the call would revert), the worst-case fee, whether the balance covers it, and the call\'s return data. ' +
-    'Local mode runs the full check; hosted mode runs the policy and an eth_call.',
+    'Local mode runs the full check; hosted mode runs the policy and an eth_call made from the wallet\'s address with the value, and answers ok null when the host could not make the call that way.',
   {
     wallet_id: z.number().int().describe('Wallet ID (ignored in local mode)'),
     to: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Destination address'),
@@ -4482,7 +4527,7 @@ tool(
       kind: d.kind, to: d.to, asset: d.asset || 'native', asset_label: assetLabel(chain_id, d.asset),
       amount: d.unbounded ? 'unlimited' : formatUnits(d.raw, d.decimals),
       ...(d.kind === 'approval' ? { note: 'an approval: `to` is the spender being allowed to pull `amount` of `asset`' } : {}),
-      ...(d.credits ? { credits: d.credits.map((c) => ({ account: c.account, call: c.what, note: `the ${c.role}; under a policy it is checked against the recipient lists` })) } : {}),
+      ...(d.credits ? { credits: d.credits.map((c) => ({ account: c.account, call: c.what, note: c.grant ? `the ${c.role}; a standing grant with no amount, refused under a policy` : `the ${c.role}; under a policy it is checked against the recipient lists` })) } : {}),
       ...(d.carried ? { carried_native: { amount: formatUnits(d.carried.raw, nativeDecimals(chain_id)), to: d.carried.to, note: 'native value sent along with the calldata: a second spend, against native_budget, to the called contract' } } : {}),
     };
     if (isLocalMode()) {
@@ -4491,13 +4536,45 @@ tool(
       if (typeof sim.refusal === 'string') sim.refusal = boundedError(sim.refusal).message;
       return jsonResponse({ ...sim, ok: Boolean(sim.ok) && policy.ok, moves, policy: policy.ok ? 'ok' : policy.reason, mode: 'local' });
     }
+    // The call is made as the wallet would make it: from its address, with
+    // the value. Until 1.14.37 neither was sent, so the answer was for a
+    // zero-value call from nobody: a payable call, a call that reads its
+    // sender, or one that needs the wallet's balance or allowance could
+    // answer ok here and revert when sent, or the other way round. The host
+    // repeats the sender and the value it used. One that does not (an older
+    // host, or a wallet whose address could not be read) made the old call,
+    // and the verdict is then null, not true.
+    let from: string | null = null;
+    try { from = await payerAddress(wallet_id); } catch { from = null; }
+    const valueHex = '0x' + BigInt(valueRaw).toString(16);
     let returnData: string | null = null;
     let callError: string | null = null;
+    let asSent = false;
     try {
-      const r = (await api('/eth-call', 'POST', { chain_id, to, data: data || '0x' }, { 'X-AGW-SKIP-X402': 'true' })) as { result?: string };
+      const r = (await api('/eth-call', 'POST', { chain_id, to, data: data || '0x', ...(from ? { from } : {}), ...(BigInt(valueRaw) > 0n ? { value: valueHex } : {}) }, { 'X-AGW-SKIP-X402': 'true' })) as { result?: string; from?: unknown; value?: unknown };
       returnData = typeof r?.result === 'string' ? r.result.slice(0, 2000) : null;
-    } catch (e) { callError = boundedError(e).message; }
-    return jsonResponse({ ok: policy.ok && !callError, moves, policy: policy.ok ? 'ok' : policy.reason, return_data: returnData, call_error: callError, signed: false, broadcast: false, mode: 'hosted', note: 'Hosted mode cannot run the local guards; the hosted signer applies its own limits at send time.' });
+      const usedValue = typeof r?.value === 'string' && /^0x[0-9a-fA-F]+$/.test(r.value) ? BigInt(r.value) : null;
+      asSent = from !== null && typeof r?.from === 'string' && r.from.toLowerCase() === from.toLowerCase()
+        && (BigInt(valueRaw) === 0n ? usedValue === null || usedValue === 0n : usedValue === BigInt(valueRaw));
+    } catch (e) {
+      callError = boundedError(e).message;
+      // A host that applied the sender names it in front of the node's
+      // words ("Call from 0x... failed: ..."). Without that the failure is
+      // of the old call, from nobody, which fails for most calls that read
+      // their sender and says nothing about the send.
+      asSent = from !== null && callError.toLowerCase().includes(`call from ${from.toLowerCase()} failed`);
+    }
+    // false: the policy refuses it, or the call as the wallet would make it failed. true: both passed. null: the call that was made is not the send.
+    const ok = !policy.ok ? false : !asSent ? null : !callError;
+    return jsonResponse({
+      ok, moves, policy: policy.ok ? 'ok' : policy.reason, return_data: returnData, call_error: callError,
+      simulated_as: asSent ? { from, value: formatUnits(valueRaw, 18) } : null,
+      signed: false, broadcast: false, mode: 'hosted',
+      note: (asSent
+        ? 'The call was made from the wallet\'s address with the value named. '
+        : 'The call was made with no value and from no sender (the host did not apply them, or the wallet\'s address could not be read), so it does not say whether the send would succeed, and ok is null unless the policy refuses. ')
+        + 'Hosted mode cannot run the local guards or estimate the fee; the hosted signer applies its own limits at send time.',
+    });
   },
 );
 

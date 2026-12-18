@@ -27,6 +27,7 @@ import bs58 from 'bs58';
 import { lookupTrustedDecimals } from './x402-payment.js';
 import { openKeyfile } from './keyfile.js';
 import { markMaybeLive, isMaybeLive, connectionNeverMade } from './maybe-live.js';
+import { assertToolCallLive } from './cancel.js';
 
 /* ── Program IDs ─────────────────────────────────────────────────── */
 
@@ -280,6 +281,7 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
   const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
   tx.recentBlockhash = blockhash;
   tx.feePayer = payer.publicKey;
+  assertToolCallLive('signing'); // the reads before this wait on the node; a call cancelled meanwhile is not signed (1.14.37)
   tx.sign(payer);
   if (!tx.signature) throw new Error('The transaction could not be signed.');
   const local = bs58.encode(tx.signature);

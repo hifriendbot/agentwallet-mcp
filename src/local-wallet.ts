@@ -45,6 +45,7 @@ import { uptoTypedData, type UptoPermit2Authorization } from './x402-permit2.js'
 import { openKeyfile } from './keyfile.js';
 import { markMaybeLive } from './maybe-live.js';
 import { printableLabel, printableLine } from './text.js';
+import { assertToolCallLive } from './cancel.js';
 
 /* ── Key loading ─────────────────────────────────────────────────── */
 
@@ -1103,6 +1104,10 @@ async function localSendGuarded(
   // Sign here, hash here, then hand the bytes to the node: the hash reported is
   // the one computed from the signed transaction, never the node's answer.
   const address = getLocalAddress();
+  // The caps, the gas estimate and the fee reads above all wait on the node.
+  // A call the client cancelled meanwhile stops here, before a nonce is
+  // taken or anything is signed (1.14.37).
+  assertToolCallLive('signing');
   const nonce = await account.nonceManager!.consume({ address, chainId, client: pub });
   // What this send holds against the token cap stays held until the chain has used this nonce (1.14.31).
   hold.nonce = nonce;
@@ -1292,6 +1297,7 @@ export async function localSignAuthorization(
     + BigInt(auth.value).toString(16).padStart(64, '0')) as Hex;
   await assertRpcServesChain(chainId);
   await assertWithinTokenCap(chainId, asset, calldata);
+  assertToolCallLive('signing');
   const from = getLocalAddress();
   const signature = await getLocalAccount().signTypedData(typedDataFor(chainId, asset, domain.name, domain.version, { ...auth, from }));
   return { signature, from, mode: 'local' };
@@ -1324,6 +1330,7 @@ export async function localSignPermit2Upto(chainId: number, auth: UptoPermit2Aut
   const calldata = ('0xa9059cbb' + auth.witness.to.slice(2).toLowerCase().padStart(64, '0') + BigInt(auth.permitted.amount).toString(16).padStart(64, '0')) as Hex;
   await assertRpcServesChain(chainId);
   await assertWithinTokenCap(chainId, token, calldata);
+  assertToolCallLive('signing');
   const from = getLocalAddress();
   const signature = await getLocalAccount().signTypedData(uptoTypedData(chainId, { ...auth, from }));
   return { signature, from, mode: 'local' };

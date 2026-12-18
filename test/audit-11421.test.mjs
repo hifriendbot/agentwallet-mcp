@@ -221,8 +221,14 @@ await check('each call naming a stranger is refused for that account and never r
   });
   assert.deepEqual(wrong, []);
 });
-await check('control: the same calls naming the wallet go out', () => {
-  NEW.forEach(([name, , good], i) => assert.ok(wentOut(good), `${name}: ${rawText(byId(rNewWallet, 100 + i)).slice(0, 240)}`));
+// Since 1.14.37 a manager grant is refused under a policy whoever it names; the other calls go out.
+const GRANTS = new Set(['setRelayerApproval', 'setAuthorizationWithSig', 'allowBySig']);
+await check('control: the same calls naming the wallet go out, except the three manager grants', () => {
+  NEW.forEach(([name, , good], i) => {
+    const t = rawText(byId(rNewWallet, 100 + i));
+    if (GRANTS.has(name)) { assert.match(t, /standing grant/, `${name}: ${t.slice(0, 240)}`); assert.ok(!wentOut(good), name); }
+    else assert.ok(wentOut(good), `${name}: ${t.slice(0, 240)}`);
+  });
 });
 await check('a grant taken away (the flag is false) is not a grant and goes out', () => {
   revoke.forEach((d, i) => assert.ok(wentOut(d), rawText(byId(rRevoke, 100 + i)).slice(0, 240)));

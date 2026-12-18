@@ -116,9 +116,9 @@ await check('the refusal names the approval and quotes neither URL', () => {
 await check('a stored URL that is not a URL is refused', () => {
   assert.match(approvalRefusal('7', row('not a url'), want(A), false).error, /requested for another URL/);
 });
-await check('a path the server stored without a character it drops still matches its own copy', () => {
-  assert.equal(approvalRefusal('7', row('https://shop.example/ab'), want('https://shop.example/a%0Ab'), false), null);
-  assert.equal(approvalRefusal('7', row('https://shop.example/ab'), want('https://shop.example/a%0d%0ab'), false), null);
+await check('a path the record cannot keep as written has no approval (since 1.14.37; until then it matched the cleaned copy, and so did /ab itself)', () => {
+  assert.match(approvalRefusal('7', row('https://shop.example/ab'), want('https://shop.example/a%0Ab'), false).error, /does not keep/);
+  assert.match(approvalRefusal('7', row('https://shop.example/ab'), want('https://shop.example/a%0d%0ab'), false).error, /does not keep/);
   assert.equal(approvalRefusal('7', row('https://shop.example/a%5Eb'), want('https://shop.example/a%5Eb'), false), null);
   assert.equal(approvalRefusal('7', row('https://shop.example/a%7Bb%7D'), want('https://shop.example/a{b}'), false), null);
 });

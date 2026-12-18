@@ -535,6 +535,23 @@ function approvalUrlKey(url: string): string | null {
   return s;
 }
 
+/**
+ * Whether the approval record can keep this URL's origin and path as
+ * written. The server's cleaner drops an escaped line break (and a "^" a
+ * runtime left unescaped), so the record of /pa%0Ay reads /pay. Until
+ * 1.14.37 the URL being paid was reduced the same way before the two were
+ * compared, which let a path that holds such a character match its own
+ * record and also made an approval for /pay cover /pa%0Ay, /pa%0Dy and
+ * every other path that differs from it only by those characters. A URL
+ * the record cannot keep now has no approval: none is requested for it and
+ * none covers it.
+ */
+export function approvalUrlStorable(url: string): boolean {
+  let s: string;
+  try { s = approvalResourceUrl(url); } catch { return false; }
+  return approvalUrlKey(url) === s;
+}
+
 export function approvalRefusal(
   approvalId: string,
   row: ApprovalRow | null | undefined,
@@ -584,6 +601,11 @@ export function approvalRefusal(
     return { error: `Approval ${approvalId} is not tied to a URL, so it cannot be held to this one and does not cover this payment. Ask for a new approval for this URL.` };
   }
   if (stored && want.url !== undefined) {
+    // The URL being paid is compared as written, never reduced to what the
+    // record would have kept of it (1.14.37).
+    if (!approvalUrlStorable(want.url)) {
+      return { error: `Approval ${approvalId} does not cover this payment: the path of this URL holds a character the approval record does not keep (an escaped line break, for one), so the record would name another path and no approval can be held to this URL.` };
+    }
     const approvedFor = approvalUrlKey(stored);
     const payingFor = approvalUrlKey(want.url);
     if (approvedFor === null || payingFor === null || approvedFor !== payingFor) {
