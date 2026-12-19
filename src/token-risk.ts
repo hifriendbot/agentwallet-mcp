@@ -28,13 +28,23 @@ function num(v: unknown): number | null {
   const n = Number(v); return Number.isFinite(n) ? n : null;
 }
 function flag(v: unknown): boolean { return v === '1' || v === 1 || v === true; }
+/**
+ * A flag GoPlus may send as an object instead of a bare value: its imitation
+ * marker arrives as { value: 1, true_token_address: "0x..." }. Read as a bare
+ * value alone, the object never matched and the marker never fired (until
+ * 1.14.38). Both shapes are read.
+ */
+function flagOrObject(v: unknown): boolean {
+  if (v !== null && typeof v === 'object' && !Array.isArray(v)) return flag((v as Record<string, unknown>).value);
+  return flag(v);
+}
 
 /** Turn a GoPlus token_security record into a verdict. Exported so it can be unit-tested offline. */
 export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   const flags: string[] = []; const notes: string[] = []; let score = 0;
   const add = (cond: boolean, name: string, pts: number, note?: string) => { if (cond) { flags.push(name); score += pts; if (note) notes.push(note); } };
   add(flag(r.is_honeypot), 'honeypot', 100, 'GoPlus marks this token as a honeypot: it can be bought but not sold.');
-  add(flag(r.fake_token), 'fake_token', 100, 'Flagged as an imitation of a known token.');
+  add(flagOrObject(r.fake_token), 'fake_token', 100, 'Flagged as an imitation of a known token.');
   add(flag(r.is_airdrop_scam), 'airdrop_scam', 80);
   add(flag(r.cannot_sell_all), 'cannot_sell_all', 60);
   add(flag(r.transfer_pausable), 'transfer_pausable', 30, 'The owner can pause transfers.');
@@ -67,10 +77,14 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   // 2026-12-02, 1.14.22). An airdrop scam and a token that cannot be sold in
   // full are not owner powers either, so they keep their score as well
   // (1.14.29). The power to change a balance stays under the trust list: a
-  // trust-listed stablecoin carries that flag.
+  // trust-listed stablecoin carries that flag. A buy or sell tax above 10% is
+  // not an owner power either: it is what a trade in the token costs now, and
+  // a record that is trust-listed and taxed at 100% read "low" (until
+  // 1.14.38). Holder concentration and liquidity stay under the trust list: a
+  // well-known token is often held mostly by one custodian or issuer.
   if (flag(r.trust_list)) {
     notes.push('On GoPlus trust list (well-known token).');
-    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all'];
+    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all', 'buy_tax_high', 'sell_tax_high'];
     if (!flags.some(f => contradictsTrust.includes(f))) score = Math.min(score, 5);
   }
   score = Math.min(100, score);

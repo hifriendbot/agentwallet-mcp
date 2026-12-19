@@ -354,7 +354,8 @@ await check('the key and the policy agree on the host', () => {
 });
 await check('control: any other IPv6 address stays its own resource, a trailing dot is still dropped, and a port is kept', () => {
   assert.equal(authorizationResource('https://[2606:4700:4700::1111]/pay'), 'https://[2606:4700:4700::1111]/pay');
-  assert.equal(authorizationResource('https://[::102:304]/pay'), 'https://[::102:304]/pay');
+  assert.equal(authorizationResource('https://[::102:304]/pay'), 'https://1.2.3.4/pay'); // the compatible form is the IPv4 host since 1.14.38
+  assert.equal(authorizationResource('https://[2001:4860:4860::8888]/pay'), 'https://[2001:4860:4860::8888]/pay');
   assert.equal(authorizationResource('https://api.example.com./pay?a=1'), 'https://api.example.com/pay?a=1');
   assert.equal(authorizationResource('https://API.example.com:8443/it%65m'), 'https://api.example.com:8443/item');
   assert.notEqual(authorizationResource('https://203.0.113.7/pay'), authorizationResource('https://203.0.113.8/pay'));

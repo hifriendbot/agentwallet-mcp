@@ -316,6 +316,16 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
   '426a8493': { kind: 'approval', what: 'EIP-6909 approve', toIndex: 0, amountIndex: 2, nft: true },                     // approve(address,uint256,uint256)
   '095bcdb6': { kind: 'token', what: 'EIP-6909 transfer', toIndex: 0, amountIndex: 2, nft: true },                       // transfer(address,uint256,uint256)
   fe99049a: { kind: 'token', what: 'EIP-6909 transferFrom', toIndex: 1, amountIndex: 3, nft: true },                     // transferFrom(address,address,uint256,uint256)
+  // The signed approval of one NFT, in the shape the Uniswap V3 position
+  // manager defines: it does what ERC-721 approve(spender, tokenId) does, with
+  // the owner's signature in the call. From 1.14.21 it was read for the
+  // spender alone, as an account a protocol call names, so under a policy it
+  // reserved nothing, skipped assets.allow and passed inside a multicall,
+  // while approve on the same contract was an unpriced NFT approval, held to
+  // the list and refused under a dollar budget. Since 1.14.38 it is that
+  // approval: one token (there is no amount word), of the contract called, to
+  // the spender.
+  '7ac2ff7b': { kind: 'approval', what: 'NFT permit', toIndex: 0, amountIndex: -1, nft: true },                          // permit(address,uint256,uint256,uint8,bytes32,bytes32)
   // Redemptions (reported privately 2026-11-02, 1.14.10): a vault or lending
   // position is the wallet's asset, and its withdraw and redeem calls name a
   // receiver, so a zero-value call paid the whole position to any address
@@ -452,7 +462,7 @@ const ACCOUNT_WORDS: Record<string, AccountWord> = {
   // Uniswap V3 NonfungiblePositionManager: who gets the position, and who is paid what it releases.
   '88316456': { what: 'Uniswap V3 position mint', index: 9, role: 'receiver of the position' },               // mint((address,address,uint24,int24,int24,uint256,uint256,uint256,uint256,address,uint256))
   fc6f7865: { what: 'Uniswap V3 position collect', index: 1, role: 'recipient of the collected tokens', zeroSelf: true },   // collect((uint256,address,uint128,uint128))
-  '7ac2ff7b': { what: 'Uniswap V3 position permit', index: 0, role: 'spender approved over the position' },   // permit(address,uint256,uint256,uint8,bytes32,bytes32)
+  // The position permit is an approval and is priced as one in SPEND_LAYOUTS (1.14.38); it was listed here from 1.14.21.
   // Shapes added in 1.14.21 (reported privately 2026-12-02): a debt-mode flash
   // loan, a Balancer relayer grant, a Compound III collateral purchase, and the
   // signed forms of the two manager grants above.
@@ -746,6 +756,41 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
   return null;
 }
 
+const PERMIT2_BATCH_SELECTOR = '2a2d80d1'; // permit(address,((address,uint160,uint48,uint48)[],address,uint256),bytes)
+const PERMIT2_BATCH_PARAMS = [
+  { type: 'address' },
+  { type: 'tuple', components: [{ type: 'tuple[]', components: [{ type: 'address' }, { type: 'uint160' }, { type: 'uint48' }, { type: 'uint48' }] }, { type: 'address' }, { type: 'uint256' }] },
+  { type: 'bytes' },
+] as const;
+/**
+ * The first unlimited allowance a Permit2 permitBatch grants, described as
+ * the same grant is when Permit2 approve or a single permit makes it, or null
+ * when every allowance in the batch is bounded. A batch that cannot be
+ * decoded, or that holds more entries than are read, is refused: an unlimited
+ * allowance inside it could not be ruled out.
+ */
+function unlimitedGrantInPermitBatch(data: string, to: string): DescribedSend | null {
+  const optIn = 'Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy). Nothing was signed.';
+  let details: ReadonlyArray<ReadonlyArray<unknown>>;
+  let spender: string;
+  try {
+    const decoded = decodeAbiParameters(PERMIT2_BATCH_PARAMS, ('0x' + data.slice(10)) as `0x${string}`) as unknown as [string, [ReadonlyArray<ReadonlyArray<unknown>>, string, bigint], string];
+    details = decoded[1][0];
+    spender = String(decoded[1][1]);
+  } catch {
+    throw new Error(`the Permit2 batch permit sent to ${to} could not be decoded into the allowances it grants, so an unlimited approval inside it cannot be ruled out; refused rather than passed unread. ${optIn}`);
+  }
+  if (details.length > MULTICALL_MAX_CALLS) throw new Error(`the Permit2 batch permit sent to ${to} grants ${details.length} allowances, more than the ${MULTICALL_MAX_CALLS} that are read for an unlimited approval; refused. ${optIn}`);
+  for (const entry of details) {
+    if (BigInt(entry[1] as bigint) < UNBOUNDED_APPROVAL) continue;
+    return {
+      kind: 'approval', to: spender, asset: String(entry[0]), raw: UINT256_MAX.toString(), decimals: 0, unbounded: true,
+      wrapped: `It is one of ${details.length} allowances in a Permit2 batch permit (selector 0x${PERMIT2_BATCH_SELECTOR}) sent to ${to}.`,
+    };
+  }
+  return null;
+}
+
 /**
  * The sum of the `amounts` array of an ERC-1155 safeBatchTransferFrom, read
  * through the caller's word reader so a short word refuses the whole call.
@@ -862,6 +907,18 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       try { decimals = await resolveTrustedDecimals(chainId, token); } catch { decimals = 0; }
       return { kind: layout.kind, to: counterparty, asset: token, raw: amount.toString(), decimals, ...(carried ? { carried } : {}), ...called };
     }
+    // Without a policy a Permit2 call the table does not price goes on to the
+    // local caps or the hosted signer, as it always has. One of them grants
+    // allowances: permitBatch sets several in one call, each up to the
+    // largest amount Permit2 holds. An unlimited approval is refused by
+    // default with or without a policy, and Permit2 approve and the single
+    // permit were, while the batch was never read and went out (until
+    // 1.14.38). It is read for that one thing here; a bounded batch passes as
+    // before, and one that cannot be read is refused.
+    if (isPermit2 && !POLICY.path && data.slice(2, 10).toLowerCase() === PERMIT2_BATCH_SELECTOR && !unlimitedApprovalsAllowed()) {
+      const grant = unlimitedGrantInPermitBatch(data, to);
+      if (grant) return grant;
+    }
     // Every priced layout has returned by now; a Permit2 target here is a call
     // the table does not know.
     if (isPermit2 && POLICY.path) {
@@ -950,6 +1007,17 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     const t = targetAllowed(POL(), d.asset, chainId); // the token, vault or SPL mint being moved; contracts.deny binds it (a mint since 1.14.17)
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
   }
+  // The other party of a call the table prices: the spender of an approval,
+  // the recipient of a token transfer. contracts.deny was asked about the
+  // token and about the contract called, and about any address in the
+  // arguments of a call the table cannot price (1.14.35), but not about this
+  // one, which only the recipient lists saw. So a contract the operator had
+  // denied could still be approved, be sent tokens, and be run by the calls
+  // that call their recipient back (approveAndCall, transferAndCall, an
+  // ERC-777 send, a safe NFT transfer) (until 1.14.38).
+  if ((d.kind === 'approval' || d.kind === 'token' || d.kind === 'spl') && d.to && contractDenied(POL(), d.to, chainId)) {
+    throw new Error(`policy denies contract ${d.to} on chain ${chainId} (contracts.deny), and this call names it as the ${d.kind === 'approval' ? 'spender it approves' : 'recipient it pays'}. Nothing was signed.`);
+  }
   if (d.carried) {
     const t = targetAllowed(POL(), d.carried.to, chainId); // the contract that keeps the value
     if (!t.ok) throw new Error(t.reason + ' Nothing was signed.');
@@ -1031,6 +1099,11 @@ function paymentTargetsAllowed(chainId: number, token: string, option: X402Requi
     return contractDenied(POL(), String(option.payTo), chainId)
       ? { ok: false, reason: `policy denies contract ${serverText(option.payTo)} on chain ${chainId} (contracts.deny); a send with no calldata still runs the code of a contract it is sent to.` }
       : { ok: true };
+  }
+  // A token payment names payTo as the recipient of a transfer; a contract in
+  // contracts.deny is refused there as it is on transfer_token (1.14.38).
+  if (contractDenied(POL(), String(option.payTo), chainId)) {
+    return { ok: false, reason: `policy denies contract ${serverText(option.payTo)} on chain ${chainId} (contracts.deny), and this payment names it as the recipient.` };
   }
   const targets = [token];
   if (isUpto) {
@@ -1397,7 +1470,12 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
   let reservedChain: number | null = null;
   let local: LocalContext | undefined;
   // A call the client has cancelled goes no further than its reads (1.14.37).
-  if (method === 'POST' && m) assertToolCallLive('anything was reserved or signed');
+  // Since 1.14.38 that is asked of every request that is not a GET, not only
+  // of a send or a sign: the hosted x402 signing routes, the request that
+  // emails the owner for an approval, a wallet being created, paused or
+  // deleted. Until then those went out after the client had called the tool
+  // off, and a cancelled pay_x402 could still leave a signed authorization.
+  if (method !== 'GET') assertToolCallLive(m ? 'anything was reserved or signed' : 'the request was sent');
   if (method === 'POST' && m && body && signsTx) {
     const chainId = localChainId(body, new URLSearchParams(path.split('?')[1] || ''));
     // The custodian must execute on the chain the policy priced. A body with
@@ -1429,7 +1507,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // (decimals, a token account), and a cancellation that arrived meanwhile
     // stops the call before the signer is reached. The throw is inside this
     // try, so what was reserved is voided: nothing left the process.
-    if (method === 'POST' && m) assertToolCallLive('the request reached the signer');
+    if (method !== 'GET') assertToolCallLive(m ? 'the request reached the signer' : 'the request was sent');
     const out = await apiInner(path, method, body, extraHeaders, local);
     // A custodian that answers with a chain other than the one it was asked
     // for executed somewhere the ledger did not count; the line cannot be
@@ -1566,7 +1644,12 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   }
 
   if (!res.ok) {
-    const error = serverText((data as { error?: unknown }).error) || `HTTP ${res.status}`;
+    // A body that is valid JSON and not an object (null, a number, a string)
+    // has no error field to read. Reading one from null threw here, before
+    // the status was classified, so a 5xx answered with the body "null" on a
+    // send or a sign voided the reservation where every other 5xx keeps it
+    // counted (until 1.14.38).
+    const error = serverText((data as { error?: unknown } | null | undefined)?.error) || `HTTP ${res.status}`;
     // The host was reached and answered. A 4xx is its refusal and the
     // reservation is voided; a 5xx on a send or sign came after it took the
     // request, and the custodian may have broadcast before whatever failed
@@ -1898,9 +1981,10 @@ async function handleX402Payment(
   };
   const paymentHeader = Buffer.from(JSON.stringify(proof)).toString('base64');
 
-  // Wait briefly for tx confirmation (EVM ~2s, Solana ~6s)
+  // Wait briefly for tx confirmation (EVM ~2s, Solana ~6s). A call the client
+  // cancels during the wait ends it at once.
   const waitMs = isSolanaChain(chainId) ? 8000 : 3000;
-  await new Promise(resolve => setTimeout(resolve, waitMs));
+  await waitUnlessCancelled(waitMs);
 
   // Retry original request with payment proof; the payment rides along in the result,
   // which used to say nothing about it (round 3). The retry goes through
@@ -1913,8 +1997,15 @@ async function handleX402Payment(
   // When that retry fails the fee is already paid, and the error is all the
   // caller gets, so it carries the payment (1.14.32). Without it nothing in
   // the result said a payment had been made, and repeating the call paid again.
+  // The retry is the send or sign the client asked for. It goes through
+  // apiInner, so the question api() asks is asked here: a call cancelled
+  // while the fee was being paid or confirmed does not go on to the signer
+  // (1.14.38; until then the retry went out and its hash reached nobody).
+  // The fee is already paid, and the error says so like any other failure of
+  // the retry.
   let paid: unknown;
   try {
+    assertToolCallLive('the request reached the signer');
     paid = await apiInner(originalPath, originalMethod, originalBody, { 'X-PAYMENT': paymentHeader });
   } catch (e) {
     const said = String((e as Error)?.message ?? e).replace(/\s+$/, '');
@@ -2027,6 +2118,16 @@ function hasHeader(headers: Record<string, string>, lower: string): boolean {
 /** A tools/call the client cancelled must not go on to sign: the SDK drops the result but leaves the handler running. */
 function assertNotCancelled(signal: AbortSignal | undefined, stage: string): void {
   if (signal?.aborted) throw new Error(`pay_x402 was cancelled by the client before ${stage}; nothing more was signed or sent.`);
+}
+/** Wait `ms`, or until the client cancels the tool call in progress, whichever comes first. The caller asks afterwards whether the call is still live. */
+function waitUnlessCancelled(ms: number): Promise<void> {
+  const signal = toolCallSignal();
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 }
 
 function looksLikeTxHash(v: unknown): v is string {
@@ -2352,7 +2453,7 @@ const AddressSchema = z.string().regex(
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.37',
+    version: '1.14.38',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3194,6 +3295,8 @@ async function sendPermit2ApprovalFor(walletId: number, chainId: number, token: 
   if (!exact) throw new Error('x402 upto: the Permit2 approval for this payment did not decode as an approval of exactly its maximum to Permit2; refused. Nothing was signed.');
   assertSendTarget(d, chainId);
   for (const r of [assetAllowed(POL(), chainId, d.asset), recipientAllowed(POL(), d.to)]) if (!r.ok) throw new Error(r.reason + ' Nothing was signed.');
+  // Through apiInner, so the question api() asks of every send is asked here (1.14.38).
+  assertToolCallLive('the Permit2 approval was sent');
   const out = (await apiInner(`/wallets/${walletId}/send`, 'POST', body, headers)) as { tx_hash?: unknown; chain_id?: unknown };
   if (typeof out?.chain_id === 'number' && out.chain_id !== chainId) console.error(`[agentwallet] Permit2 approval: CHAIN MISMATCH: asked for chain ${chainId}, the API host reports chain ${out.chain_id}.`);
   return typeof out?.tx_hash === 'string' ? out.tx_hash : '';
@@ -3294,7 +3397,7 @@ tool(
     const reqOptions: RequestInit = {
       method,
       headers: reqHeaders,
-      signal: AbortSignal.timeout(30_000), // 30s timeout
+      signal: cancel ? AbortSignal.any([AbortSignal.timeout(30_000), cancel]) : AbortSignal.timeout(30_000), // 30s timeout; a cancelled call stops waiting (1.14.38)
     };
     if (reqBody && method !== 'GET' && method !== 'HEAD') {
       reqOptions.body = reqBody;
@@ -3504,7 +3607,8 @@ tool(
         `AgentWallet: approve this x402 payment?`,
         `${amount} ${tokenLabel} on chain ${chainId} to ${option.payTo}`,
         `for ${authorizationResource(url)} (${METHOD})`,
-        humanCanLift ? `This is above the per-payment cap of ${effectiveMax}; the policy allows a human to admit up to ${appr!.max}.` : confirmWhy,
+        // Both figures are in the asset's own units, as the cap is, and the question says so (1.14.38).
+        humanCanLift ? `This is above the per-payment cap of ${effectiveMax} ${tokenLabel}; the policy allows a human to admit up to ${appr!.max} ${tokenLabel}.` : confirmWhy,
         option.description ? `The endpoint describes it as (its own words, unverified): ${serverText(option.description)}` : '',
       ].filter(Boolean), (appr?.timeout_seconds ?? 300) * 1000);
       if (verdict !== 'accept') {
@@ -3689,6 +3793,11 @@ tool(
           });
         }
         uptoAuth = buildUptoAuthorization(payer, option);
+        // The reads above wait on the API host and the node. The signal was
+        // asked once, before them, so a call cancelled during them went on to
+        // reserve, approve and sign (until 1.14.38). It is asked again here,
+        // before anything is reserved, and before each step below that sends.
+        assertNotCancelled(cancel, 'anything was reserved or signed');
         ledgerSeq = reserveSpend({ ...policyInput, method: 'permit2', proof: { nonce: uptoAuth.nonce } }); // budget reserved before the signature exists, and before any approval is broadcast
         if (needsApproval) {
           // The automatic approval is for exactly this payment's maximum, never
@@ -3708,8 +3817,10 @@ tool(
             if (isMaybeLive(e)) { approvalMaybeLive = true; LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment may be live: ${(e as Error).message}`); }
             throw e;
           }
-          await new Promise(res => setTimeout(res, 4000));
+          await waitUnlessCancelled(4000);
         }
+        // Thrown inside this try: the reservation is released, or kept counted when the approval above went out.
+        assertNotCancelled(cancel, 'signing');
         const signature = await signPermit2(wallet_id, chainId, uptoAuth, approvalUsed);
         const payload = buildPaymentPayloadRaw(x402Version, option, uptoPayload(uptoAuth, signature), paymentInfo.resource, paymentInfo.extensions);
         const h = paymentHeaderFor(x402Version, payload);
@@ -3720,6 +3831,7 @@ tool(
         payerDelegationInfo = await payerDelegation(chainId, payer);
         const domain = await resolveTokenDomain(chainId, tokenAddress, option.extra);
         authorization = buildAuthorization(payer, option);
+        assertNotCancelled(cancel, 'anything was reserved or signed'); // the reads above waited; see the upto branch (1.14.38)
         ledgerSeq = reserveSpend({ ...policyInput, method: 'eip3009', proof: { nonce: authorization.nonce } }); // budget reserved before the signature exists
         const signature = await signAuthorization(wallet_id, chainId, tokenAddress, domain, authorization, approvalUsed);
         const payload = buildPaymentPayload(x402Version, option, authorization, signature, paymentInfo.resource, paymentInfo.extensions);
@@ -4364,12 +4476,17 @@ tool(
       withinCap = isWithinCap(rawAmount, trustedDecimals, cap);
       const a18 = rawToUnits(rawAmount, trustedDecimals);
       if (!withinCap) {
-        if (anyLocalMode() && appr?.max && a18 <= policyUnits(appr.max)) human = `above the cap of ${cap}; the policy lets the human at the client admit it (up to ${appr.max}) through elicitation`;
+        if (anyLocalMode() && appr?.max && a18 <= policyUnits(appr.max)) human = `above the cap of ${cap} ${tokenLabel}; the policy lets the human at the client admit it (up to ${appr.max} ${tokenLabel}) through elicitation`;
         // An emailed approval covers a signed authorization only. For a
         // broadcast payment (the chain's coin, Solana, an AgentWallet receipt
         // paywall) pay_x402 refuses above the cap whatever is approved, and
         // until 1.14.36 the quote still named the approval as the way through.
         else if (!anyLocalMode() && !quoteWillSign) refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY), and an emailed approval cannot cover it: this is a broadcast transfer (native coin, Solana, or an AgentWallet receipt paywall), which the hosted signer does not bind to an approval.`);
+        // pay_x402 requests no approval for a URL the approval record would
+        // not keep as written, and no approval covers one (1.14.37). The
+        // quote still named the emailed approval as the way through for such
+        // a URL (until 1.14.38).
+        else if (!anyLocalMode() && !approvalUrlStorable(url)) refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY), and an emailed approval cannot cover it: the path of this URL holds a character the approval record does not keep as written, so an approval could not be held to this URL.`);
         else if (!anyLocalMode()) human = `above the cap of ${cap}; a hosted wallet can email its owner for approval (request_approval)`;
         else refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY) and no policy approval.max admits it.`);
       } else if (appr?.above && usdOf(chainId, tokenAddress, rawAmount, trustedDecimals) === null) {

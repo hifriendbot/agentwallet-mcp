@@ -196,8 +196,10 @@ await check('control: any other IPv6 address stays its own host, in brackets', (
   assert.equal(canonicalHost('[2606:4700:4700::1111]'), '[2606:4700:4700::1111]');
   assert.equal(hostOf('https://[2606:4700:4700::1111]:8443/x'), '[2606:4700:4700::1111]');
   assert.equal(hostOf('https://Example.com./'), 'example.com');
-  assert.equal(canonicalHost('[::102:304]'), '[::102:304]', 'only the IPv4-mapped form is unwrapped');
-  assert.equal(canonicalHost('[::ffff:0:102:304]'), '[::ffff:0:102:304]');
+  // Since 1.14.38 the translated and compatible forms are unwrapped too: the connection layer connects both to the IPv4 address.
+  assert.equal(canonicalHost('[::102:304]'), '1.2.3.4');
+  assert.equal(canonicalHost('[::ffff:0:102:304]'), '1.2.3.4');
+  assert.equal(canonicalHost('[2001:4860:4860::8888]'), '[2001:4860:4860::8888]', 'an address that carries no IPv4 address stays as written');
 });
 
 /* The hosted API: records every send and sign it is asked for. */

@@ -458,7 +458,7 @@ const PERMIT2_SELECTORS = new Set(['87517c45', '2b67b570', '2a2d80d1', '36c78516
    and so read as "not a token" to the cap, which let setApprovalForAll to an
    attacker through uncapped (2026-10-04 round 2, verified on a live
    collection). Nothing prices an NFT, so these are refused outright. */
-const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '2eb2c2d6', '959b8c3f', // plus ERC-777 authorizeOperator: an unbounded delegation
+const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '2eb2c2d6', '959b8c3f', '7ac2ff7b', // 7ac2ff7b: the signed approval of one NFT, permit(address,uint256,uint256,uint8,bytes32,bytes32) (1.14.38) // plus ERC-777 authorizeOperator: an unbounded delegation
   '558a7297', '426a8493', '095bcdb6', 'fe99049a']); // EIP-6909 setOperator, approve, transfer, transferFrom: a multi-token contract has no decimals() either (1.14.10)
 /* ERC-721 declares transferFrom(address,address,uint256) and
    approve(address,uint256) with the same selectors as ERC-20, and there the
@@ -520,7 +520,7 @@ const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
    keeps the hold. */
 const ALLOWANCE_HOLD_MS = 5 * 60 * 1000;
 /** One send's handle on the holds it wrote; `nonce` is set once the send has taken one, `mined` once the chain has used it. */
-export interface AllowanceHoldOwner { nonce?: number; mined?: boolean }
+export interface AllowanceHoldOwner { nonce?: number; mined?: boolean; /** Set by an allowance increase: the check repeated once the send has its nonce (1.14.38). */ recheck?: (nonce: number) => Promise<void> }
 type AllowanceHold = { total: bigint; until: number; owner: AllowanceHoldOwner };
 const allowanceHolds = new Map<string, AllowanceHold[]>();
 const holdCounts = (h: AllowanceHold, now: number): boolean => h.until > now || (h.owner.nonce !== undefined && !h.owner.mined);
@@ -669,7 +669,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * call. Now both are priced, but only on the chain's own wrapped-native
  * contract; the same selectors on any other token stay refused.
  */
-async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: object, batchTotals?: Map<string, bigint>) {
+async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: AllowanceHoldOwner, batchTotals?: Map<string, bigint>) {
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -874,7 +874,53 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         `Retry once it is mined, or use approve with an absolute amount; the cap itself is the operator's to change.`
       );
     }
-    if (hold) holdAllowance(holdKey, total, hold);
+    if (hold) {
+      holdAllowance(holdKey, total, hold);
+      // Asked once more when the send has its nonce (1.14.38). The check
+      // above and the nonce are several reads apart, and a second process
+      // signing with the same key can broadcast in between: its transaction
+      // was not waiting when this one was judged, takes the nonce below this
+      // one, and the two are mined one behind the other, twice the cap. With
+      // the nonce in hand the counts are read again (anything waiting below
+      // it that this process did not send refuses the increase) and so is
+      // the allowance (one already mined is in the figure). What is left is
+      // the moment between this reading and the broadcast; several processes
+      // on one key are bounded together by a shared spend policy, not by
+      // this cap.
+      const earlier = hold.recheck; // a multicall may carry several increases; each is asked again
+      hold.recheck = async (nonce: number): Promise<void> => {
+        if (earlier) await earlier(nonce);
+        let ahead: number | null;
+        let allowanceNow: bigint;
+        try {
+          ahead = await foreignPendingNonce(chainId);
+          const { pub } = clients(chainId);
+          allowanceNow = await pub.readContract({ address: token, abi: ERC20_ABI, functionName: 'allowance', args: [getLocalAddress(), spender] }) as bigint;
+        } catch (err) {
+          throw new Error(
+            `Blocked by local guard: the wallet's transaction counts and the allowance of ${spender} on ${token} could not be read again once the send had its nonce ` +
+            `(${String((err as Error).message).split('\n')[0]}), so the total this ${layout.what} would leave cannot be checked against AGENTWALLET_MAX_TX_TOKEN. Nothing was signed.`
+          );
+        }
+        if (ahead !== null && ahead < nonce) {
+          throw new Error(
+            `Blocked by local guard: a transaction this server did not send (nonce ${ahead}) reached the node ahead of this ${layout.what} while it was being checked, ` +
+            `so the allowance it was judged on may be about to change and the total it would leave cannot be checked against AGENTWALLET_MAX_TX_TOKEN. Nothing was signed. ` +
+            `Retry once that transaction is mined, or use approve with an absolute amount; the cap itself is the operator's to change.`
+          );
+        }
+        const nowMs = Date.now();
+        const others = (allowanceHolds.get(holdKey) ?? []).filter((h) => h.owner !== hold && holdCounts(h, nowMs)).reduce((most, h) => (h.total > most ? h.total : most), 0n);
+        const totalNow = (others > allowanceNow ? others : allowanceNow) + amount;
+        if (totalNow > capRaw) {
+          throw new Error(
+            `Blocked by local guard: ${layout.what} of ${amount} base units would leave a standing allowance of ${totalNow} base units for ${spender}, ` +
+            `above AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals): the allowance changed while this send was being checked. Nothing was signed. ` +
+            `Use approve with an absolute amount; the cap itself is the operator's to change.`
+          );
+        }
+      };
+    }
   } else if (hold && amount > 0n && ABSOLUTE_APPROVAL_SPENDER_WORD[selector] !== undefined) {
     // approve sets the allowance outright, and the wallet's transactions are
     // mined in the order they were sent, so the amount of an approve on its
@@ -1053,7 +1099,7 @@ async function localSendGuarded(
   // priced the call on answers it gave before it was known to serve this
   // chain. The call is priced again on what it says now; nothing is signed
   // on a figure from another chain (1.14.20).
-  if (!chainKnown && data && data !== '0x') { releaseAllowanceHolds(hold); await assertWithinTokenCap(chainId, to, data, valueWei, 0, hold); }
+  if (!chainKnown && data && data !== '0x') { releaseAllowanceHolds(hold); hold.recheck = undefined; await assertWithinTokenCap(chainId, to, data, valueWei, 0, hold); }
   const { pub, wallet } = clients(chainId);
   const account = getLocalAccount();
   const base = { account, to, value: valueWei, ...(data ? { data } : {}) };
@@ -1111,6 +1157,14 @@ async function localSendGuarded(
   const nonce = await account.nonceManager!.consume({ address, chainId, client: pub });
   // What this send holds against the token cap stays held until the chain has used this nonce (1.14.31).
   hold.nonce = nonce;
+  // An allowance increase is judged again now that its nonce is known (see
+  // the token cap). A refusal hands the nonce back: nothing was signed.
+  if (hold.recheck) {
+    try { await hold.recheck(nonce); } catch (e) {
+      account.nonceManager!.reset({ address, chainId });
+      throw e;
+    }
+  }
   // Nothing has left the process until sendRawTransaction below. If preparing
   // or signing throws, the nonce just taken was never used: hand it back, or
   // every later send in this process goes out one nonce ahead and waits in the

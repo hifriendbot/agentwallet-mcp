@@ -19,6 +19,7 @@
 import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, utimesSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { printableText, printableJson } from './text.js';
+import { warnIfReadableByOthers } from './keyfile.js';
 import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost, hostMatches } from './policy.js';
 
 /**
@@ -154,6 +155,12 @@ export class Ledger {
     if (path) {
       // Create it now so a permissions problem shows at startup, not at the first spend.
       if (!existsSync(path)) closeSync(openSync(path, 'a', 0o600));
+      // A ledger this process creates is private to the operator. One that
+      // was already there keeps the mode it has (a restored copy, a file made
+      // by hand), and every spend line is appended to it; the operator is
+      // told when other users can read it (1.14.38). The mode is not changed
+      // here: several processes may share the file on purpose.
+      else warnIfReadableByOthers(path, 'the spend ledger');
       this.sync();
     }
   }

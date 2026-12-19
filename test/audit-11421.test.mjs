@@ -198,7 +198,7 @@ const NEW = [
   ['buyCollateral', encode(BUY, [[[3], STRANGER]]), encode(BUY, [[[3], WALLET]]), /recipient of the collateral bought/],
   ['setAuthorizationWithSig', encode(MORPHO_SIG, [[[0, 0], WALLET], [[0, 1], STRANGER], [[0, 2], true]]), encode(MORPHO_SIG, [[[0, 0], WALLET], [[0, 1], WALLET], [[0, 2], true]]), /account authorized to manage the positions/],
   ['allowBySig', encode(ALLOW_SIG, [[[0], WALLET], [[1], STRANGER], [[2], true]]), encode(ALLOW_SIG, [[[0], WALLET], [[1], WALLET], [[2], true]]), /manager granted the position/],
-  ['position permit', encode(NFT_PERMIT, [[[0], STRANGER]]), encode(NFT_PERMIT, [[[0], WALLET]]), /spender approved over the position/],
+  ['position permit', encode(NFT_PERMIT, [[[0], STRANGER]]), encode(NFT_PERMIT, [[[0], WALLET]]), /not in recipients\.allow/], // since 1.14.38 it is priced as an NFT approval; its spender is still held to the list
 ];
 const revoke = [
   encode(RELAYER, [[[0], WALLET], [[1], STRANGER], [[2], false]]),
@@ -223,10 +223,12 @@ await check('each call naming a stranger is refused for that account and never r
 });
 // Since 1.14.37 a manager grant is refused under a policy whoever it names; the other calls go out.
 const GRANTS = new Set(['setRelayerApproval', 'setAuthorizationWithSig', 'allowBySig']);
-await check('control: the same calls naming the wallet go out, except the three manager grants', () => {
+await check('control: the same calls naming the wallet go out, except the three manager grants and the position permit', () => {
   NEW.forEach(([name, , good], i) => {
     const t = rawText(byId(rNewWallet, 100 + i));
     if (GRANTS.has(name)) { assert.match(t, /standing grant/, `${name}: ${t.slice(0, 240)}`); assert.ok(!wentOut(good), name); }
+    // Since 1.14.38 the position permit is an NFT approval, which this dollar budget cannot price.
+    else if (name === 'position permit') { assert.match(t, /dollar budget cannot count it/, `${name}: ${t.slice(0, 240)}`); assert.ok(!wentOut(good), name); }
     else assert.ok(wentOut(good), `${name}: ${t.slice(0, 240)}`);
   });
 });

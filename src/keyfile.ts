@@ -13,7 +13,7 @@
  * the format; a plain keyfile still works unchanged.
  */
 import { randomBytes, scryptSync, createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 
 export const KEYFILE_MARKER = 'agentwallet-keyfile';
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
@@ -84,6 +84,25 @@ export function decryptKeyfile(text: string, passphrase: string): string {
   }
 }
 
+const warnedPaths = new Set<string>();
+/**
+ * One line on stderr when a file that should be private to the operator can
+ * be read by other users of the machine (any group or other permission bit,
+ * as the keyfile check reads it). Once per path, never on Windows, where the
+ * mode bits say nothing, and silent when the file cannot be looked at: the
+ * read that follows reports that.
+ */
+export function warnIfReadableByOthers(path: string, what: string): void {
+  if (process.platform === 'win32' || warnedPaths.has(path)) return;
+  try {
+    const mode = statSync(path).mode & 0o777;
+    if (mode & 0o077) {
+      warnedPaths.add(path);
+      console.error(`AgentWallet MCP: warning, ${what} ${path} is readable by other users (mode ${mode.toString(8)}); chmod 600 it.`);
+    }
+  } catch { /* reported by the read that follows */ }
+}
+
 /** The passphrase the operator configured, or a refusal naming the variables. */
 export function keyfilePassphrase(env: NodeJS.ProcessEnv = process.env): string {
   const inline = env.AGENTWALLET_KEYFILE_PASSPHRASE;
@@ -94,6 +113,10 @@ export function keyfilePassphrase(env: NodeJS.ProcessEnv = process.env): string 
     return inline;
   }
   if (file) {
+    // The keyfile is warned about when other users can read it; the file
+    // that opens it was not looked at (until 1.14.38). A warning, as there:
+    // the file is the operator's.
+    warnIfReadableByOthers(file, 'AGENTWALLET_KEYFILE_PASSPHRASE_FILE');
     let t: string;
     try { t = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`Could not read AGENTWALLET_KEYFILE_PASSPHRASE_FILE at ${file}: ${(e as Error).message}`); }
     t = t.replace(/\r?\n$/, '');

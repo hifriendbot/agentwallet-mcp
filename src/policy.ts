@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
-import { expandIPv6 } from './ssrf-guard.js';
+import { canonicalizeHost } from './ssrf-guard.js';
 
 /** The chain ids this server gives the Solana clusters. An address there is base58; on every other chain it is 0x hex. */
 const SOLANA_CHAINS = new Set([900, 901, 902]);
@@ -337,16 +337,23 @@ export function needsLedger(p: Policy): boolean {
  * list and to the ledger's per-host sums. Until 1.14.35 it was a host of its
  * own, outside a deny entry or a ceiling written for the IPv4 address. Any
  * other IPv6 address stays as the URL parser writes it, in brackets.
+ *
+ * Which forms wrap an IPv4 address is decided in one place, by the function
+ * the connection layer uses (canonicalizeHost in ssrf-guard.ts): that layer
+ * connects the mapped form (::ffff:a.b.c.d), the translated form
+ * (::ffff:0:a.b.c.d) and the compatible form (::a.b.c.d) to the IPv4 address
+ * they carry. From 1.14.35 this function unwrapped the mapped form alone, so
+ * the other two reached the same machine as a host of their own, outside a
+ * deny entry, a ceiling or a per-host sum written for the IPv4 address, and
+ * as a second resource to the one-live-authorization key and to an
+ * approval's URL (until 1.14.38). The two layers cannot differ now.
  */
 export function canonicalHost(host: string): string {
   let h = host.trim().toLowerCase();
   if (h.startsWith('[')) {
-    // Only the IPv4-mapped form (::ffff:a.b.c.d) is unwrapped: that is the one a
-    // network stack connects to the IPv4 address itself. Any other form that
-    // embeds four bytes is an address of its own and stays one.
-    const g = h.endsWith(']') ? expandIPv6(h.slice(1, -1)) : null;
-    if (g && g.slice(0, 5).every(x => x === 0) && g[5] === 0xffff) return `${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
-    return h;
+    if (!h.endsWith(']')) return h;
+    const { ip, family } = canonicalizeHost(h);
+    return family === 4 && ip ? ip : h;
   }
   while (h.endsWith('.')) h = h.slice(0, -1);
   return h;

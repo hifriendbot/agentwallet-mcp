@@ -532,6 +532,13 @@ function approvalUrlKey(url: string): string | null {
   try { s = approvalResourceUrl(url); } catch { return null; }
   s = s.replace(/[^A-Za-z0-9\-~+_.?#=!&;,/:%@$|*'()[\]\u0080-￿]/g, '');
   for (let prev = ''; prev !== s;) { prev = s; s = s.replace(/%0[dDaA]/g, ''); }
+  // Two more things the server's cleaner does to what it stores (1.14.38):
+  // it writes ";//" as "://" wherever it stands, and it escapes a square
+  // bracket anywhere after the host. The record of /a;//b reads /a://b and
+  // the record of /a[1] reads /a%5B1%5D.
+  s = s.replaceAll(';//', '://');
+  const pathAt = s.indexOf('/', s.indexOf('://') + 3);
+  if (pathAt >= 0) s = s.slice(0, pathAt) + s.slice(pathAt).replace(/\[/g, '%5B').replace(/\]/g, '%5D');
   return s;
 }
 
@@ -544,7 +551,10 @@ function approvalUrlKey(url: string): string | null {
  * record and also made an approval for /pay cover /pa%0Ay, /pa%0Dy and
  * every other path that differs from it only by those characters. A URL
  * the record cannot keep now has no approval: none is requested for it and
- * none covers it.
+ * none covers it. Since 1.14.38 that includes a path that holds ";//" or a
+ * square bracket, each of which the record writes another way: until then
+ * an approval requested for /a;//b was stored for /a://b, which is another
+ * path on the same host, and covered that one.
  */
 export function approvalUrlStorable(url: string): boolean {
   let s: string;
@@ -606,8 +616,13 @@ export function approvalRefusal(
     if (!approvalUrlStorable(want.url)) {
       return { error: `Approval ${approvalId} does not cover this payment: the path of this URL holds a character the approval record does not keep (an escaped line break, for one), so the record would name another path and no approval can be held to this URL.` };
     }
-    const approvedFor = approvalUrlKey(stored);
-    const payingFor = approvalUrlKey(want.url);
+    // The record is compared as the server returned it, too (1.14.38). It
+    // was reduced before the comparison, so a row whose own URL held a
+    // character the record does not keep (which the server never stores)
+    // would have matched the path left after removing it.
+    const resourceOf = (u: string): string | null => { try { return approvalResourceUrl(u); } catch { return null; } };
+    const approvedFor = resourceOf(stored);
+    const payingFor = resourceOf(want.url);
     if (approvedFor === null || payingFor === null || approvedFor !== payingFor) {
       return { error: `Approval ${approvalId} was requested for another URL (the host or the path differs), so it does not cover this payment. An approval covers the URL it was requested for; ask for a new one for this URL.` };
     }
