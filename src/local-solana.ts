@@ -298,10 +298,10 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
     // 2026-11-28). The EVM signer has marked this step since 1.14.3.
     if (classifyBroadcastFailure(e) !== 'unknown') throw e;
     const why = (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
-    throw markMaybeLive(new Error(`Transaction ${local} was signed and handed to the node, which did not answer for it (${why}). It MAY be live: check the signature on an explorer before retrying, since a retry is a second transfer.`));
+    throw markMaybeLive(new Error(`Transaction ${local} was signed and handed to the node, which did not answer for it (${why}). It MAY be live: check the signature on an explorer before retrying, since a retry is a second transfer.`), local);
   }
   // Marked, not worded: the ledger keeps the spend counted because of the marker, never because of the text (1.14.3).
-  const after = (what: string) => markMaybeLive(new Error(`Transaction ${local} was BROADCAST but ${what}. Check it on an explorer before retrying: a retry is a second transfer.`));
+  const after = (what: string) => markMaybeLive(new Error(`Transaction ${local} was BROADCAST but ${what}. Check it on an explorer before retrying: a retry is a second transfer.`), local);
   if (reported !== local) throw after(`the RPC answered with a different signature (${String(reported).slice(0, 90)}), so the node cannot be trusted about its fate`);
   const confirm = conn.confirmTransaction({ signature: local, blockhash, lastValidBlockHeight }, 'confirmed');
   const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(after(`was not confirmed within ${CONFIRM_TIMEOUT_MS / 1000} s`)), CONFIRM_TIMEOUT_MS).unref());

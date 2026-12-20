@@ -37,6 +37,8 @@ const api = createServer((req, res) => {
       balance402s++;
       return json(402, { x402Version: 1, error: 'Payment Required', accepts: [offer] });
     }
+    // Since 1.14.39 a hosted send that carries calldata reads the wallet's own address first.
+    if (req.method === 'GET' && req.url === '/wallets/1') return json(200, { id: 1, address: '0x1111111111111111111111111111111111111111' });
     json(404, { error: `mock: ${req.method} ${req.url} not served` });
   });
 });

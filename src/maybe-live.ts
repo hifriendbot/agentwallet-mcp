@@ -12,11 +12,26 @@
  * `instanceof` would not.
  */
 const MARK = Symbol.for('agentwallet.maybeLive');
+const TX = Symbol.for('agentwallet.maybeLiveTx');
 
-/** Mark `err` as thrown after the transaction may have gone out. Returns it. */
-export function markMaybeLive<T extends object>(err: T): T {
-  (err as unknown as Record<symbol, boolean>)[MARK] = true;
+/**
+ * Mark `err` as thrown after the transaction may have gone out. Returns it.
+ * `tx` is the hash or signature of that transaction when the failure knows it
+ * (1.14.39): the signer that built it, or a host that named it beside its
+ * error. pay_x402 keeps it as the receipt of the payment, so an identical
+ * call sends that receipt again instead of a second transfer.
+ */
+export function markMaybeLive<T extends object>(err: T, tx?: string | null): T {
+  (err as unknown as Record<symbol, unknown>)[MARK] = true;
+  if (typeof tx === 'string' && tx !== '') (err as unknown as Record<symbol, unknown>)[TX] = tx;
   return err;
+}
+
+/** The hash or signature a may-be-live failure named, or null when it named none. */
+export function maybeLiveTx(err: unknown): string | null {
+  if (!isMaybeLive(err)) return null;
+  const tx = (err as Record<symbol, unknown>)[TX];
+  return typeof tx === 'string' && tx !== '' ? tx : null;
 }
 
 /** Was this error thrown after the transaction may have gone out? */
@@ -24,9 +39,9 @@ export function isMaybeLive(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as Record<symbol, unknown>)[MARK] === true;
 }
 
-/** Copy the marker from `from` onto `to` (for errors re-thrown with a redacted message). */
+/** Copy the marker, and the transaction it names, from `from` onto `to` (for errors re-thrown with a redacted message). */
 export function carryMaybeLive<T extends object>(from: unknown, to: T): T {
-  return isMaybeLive(from) ? markMaybeLive(to) : to;
+  return isMaybeLive(from) ? markMaybeLive(to, maybeLiveTx(from)) : to;
 }
 
 /**

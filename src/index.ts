@@ -95,7 +95,7 @@ import {
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
 } from './policy.js';
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
-import { markMaybeLive, isMaybeLive, carryMaybeLive, connectionNeverMade } from './maybe-live.js';
+import { markMaybeLive, isMaybeLive, carryMaybeLive, connectionNeverMade, maybeLiveTx } from './maybe-live.js';
 import { discover } from './discovery.js';
 import { runToolCall, toolCallSignal, assertToolCallLive } from './cancel.js';
 
@@ -1442,6 +1442,59 @@ async function routeLocally(
   return NOT_HANDLED;
 }
 
+/** A send or a sign: a transaction leaves, or one ready to broadcast is handed back. */
+const SPEND_ROUTE = /^\/wallets\/[^/]+\/(send|sign)(\?|$)/;
+/**
+ * The two hosted routes that sign an x402 authorization (EIP-3009 "exact",
+ * Permit2 "upto"). The signature is made on the host and comes back in the
+ * answer, and an approval handed to the route is used by that signature. An
+ * answer that does not prove the host refused (no answer after the request
+ * went out, a redirect, a 5xx, a 2xx that cannot be read or carries no valid
+ * signature) leaves both unknown, so the payment's ledger line stays counted,
+ * as a send's does. Until 1.14.39 only a send or a sign was read this way,
+ * and every such answer on these routes gave the budget back.
+ */
+const X402_SIGN_ROUTE = /^\/wallets\/[^/]+\/x402\/(authorize|permit2)(\?|$)/;
+function signerRoute(method: string, path: string): 'spend' | 'x402' | null {
+  if (method !== 'POST') return null;
+  return SPEND_ROUTE.test(path) ? 'spend' : X402_SIGN_ROUTE.test(path) ? 'x402' : null;
+}
+
+/**
+ * Calldata sent to a hosted wallet's own address (1.14.39). Local mode has
+ * refused it since 1.14.33: an account with an EIP-7702 delegation runs the
+ * delegate's code as the wallet itself, so one call with a value of 0 moves
+ * the wallet's own balances in calls no policy rule here can read, and an
+ * account with no code ignores it. A hosted wallet whose key was exported and
+ * delegated elsewhere is such an account, and the hosted path let the call
+ * through wherever an unpriced call passed. It is refused here on the same
+ * terms: under a spend policy, and wherever an unlimited approval is refused.
+ * The address comes from the API host, which holds the key; a read that
+ * fails refuses, and an address is kept once it has been read.
+ */
+const hostedWalletAddress = new Map<string, string>();
+async function assertNotHostedSelfCall(walletId: string, body: Record<string, unknown>, chainId: number): Promise<void> {
+  const data = String(body.data || '');
+  const to = String(body.to || '');
+  if (isSolanaChain(chainId) || !data || data === '0x' || !/^0x[0-9a-fA-F]{40}$/.test(to)) return;
+  if (unlimitedApprovalsAllowed()) return; // no policy and the operator opened unlimited approvals: no guard is left for it to pass, as in local mode
+  let own = hostedWalletAddress.get(walletId);
+  if (own === undefined) {
+    let w: { address?: unknown; wallet_address?: unknown } | null;
+    try {
+      w = (await apiInner(`/wallets/${encodeURIComponent(walletId)}`, 'GET', undefined, { 'X-AGW-SKIP-X402': 'true' })) as { address?: unknown; wallet_address?: unknown } | null;
+    } catch (e) {
+      throw new Error(`The address of wallet ${serverText(walletId)} could not be read from the AgentWallet API host (${serverText((e as Error)?.message ?? e)}), so a call to the wallet's own address could not be ruled out; refused. Nothing was signed.`);
+    }
+    own = String(w?.address || w?.wallet_address || '');
+    if (/^0x[0-9a-fA-F]{40}$/.test(own)) hostedWalletAddress.set(walletId, own);
+  }
+  if (own.toLowerCase() !== to.toLowerCase()) return;
+  throw new Error(`calldata sent to the wallet's own address (${to}) is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
+    `runs the delegate's code as the wallet itself, moving the wallet's own balances in calls that no spend policy or approval rule here can read. ` +
+    `Send to the token or the recipient directly. Nothing was signed.`);
+}
+
 /**
  * Make an API call. If the response is 402 and auto-pay is configured,
  * automatically pay via x402 and retry the request.
@@ -1478,6 +1531,14 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
   if (method !== 'GET') assertToolCallLive(m ? 'anything was reserved or signed' : 'the request was sent');
   if (method === 'POST' && m && body && signsTx) {
     const chainId = localChainId(body, new URLSearchParams(path.split('?')[1] || ''));
+    // A chain is a whole number above zero. A call that named 0 or a negative
+    // number was priced on that number: no native_budget entry and no chain
+    // list entry can be written for it, so the spend was reserved on a chain
+    // that does not exist and the number went on to the signer (until
+    // 1.14.39). Refused here, before anything is read or reserved.
+    if (!Number.isSafeInteger(chainId) || chainId <= 0) {
+      throw new Error(`chain_id must be a whole number above zero that names a chain (8453 for Base, 900 for Solana), got ${String(chainId).slice(0, 40)}. Nothing was signed.`);
+    }
     // The custodian must execute on the chain the policy priced. A body with
     // no chain_id used to go out as it came and the hosted signer chose its
     // own default (chain 1), while the ledger said 8453 (reported privately
@@ -1488,6 +1549,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     reservedChain = chainId;
     const d = await describeSend(body, chainId);
     assertSendTarget(d, chainId);
+    if (!anyLocalMode()) await assertNotHostedSelfCall(m[1], body, chainId); // the local signer asks this itself (selfCallRefusal)
     // The signer reads the recipient's token account again when it builds the
     // send. It is handed the rent this reservation counted, and refuses to
     // create an account on more (1.14.16).
@@ -1577,13 +1639,17 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   // A timeout waiting for the answer or a reset mid-request may have reached
   // the custodian, which may have signed and broadcast; a spend there stays
   // counted (1.14.3).
+  const route = signerRoute(method, path);
+  // What an answer that proves nothing leaves open on an x402 signing route (1.14.39).
+  const x402Unknown = 'the hosted signer may have signed the authorization and used an approval it was given; the payment stays counted';
   let res: Response;
   try {
     res = await fetch(url, options);
   } catch (e) {
-    if (method === 'POST' && /^\/wallets\/[^/]+\/(send|sign)(\?|$)/.test(path) && !connectionNeverMade(e)) {
+    if (route && !connectionNeverMade(e)) {
       const cause = (e as { cause?: { code?: string; message?: string } }).cause;
       const why = (e as Error)?.name === 'TimeoutError' ? `no answer within ${API_TIMEOUT_MS / 1000} s` : (cause?.code || cause?.message || (e as Error)?.message || 'connection failed');
+      if (route === 'x402') throw markMaybeLive(new Error(`The AgentWallet API host did not answer ${path} (${why}). The request may have reached it, so ${x402Unknown}.`));
       throw markMaybeLive(new Error(`The AgentWallet API host did not answer ${path} (${why}). The request may have reached it, so a transaction may be live; check the wallet's history before retrying.`));
     }
     throw e;
@@ -1595,9 +1661,10 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     // in front of a custodian can pass the request on and still answer 3xx,
     // so the spend stays counted, as it does for a 5xx. Until 1.14.25 this
     // branch threw before that was decided and the reservation was voided.
-    if (method === 'POST' && /^\/wallets\/[^/]+\/(send|sign)(\?|$)/.test(path)) {
+    if (route === 'spend') {
       throw markMaybeLive(new Error(`${refusedRedirect} The request reached the host before it redirected, so a transaction may be live; the spend stays counted. Check the wallet's history before retrying.`));
     }
+    if (route === 'x402') throw markMaybeLive(new Error(`${refusedRedirect} The request reached the host before it redirected, so ${x402Unknown}.`));
     throw new Error(refusedRedirect);
   }
   // The host has answered a send or a sign with something other than its own
@@ -1608,10 +1675,11 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   // was read and parsed was classified: a 2xx whose body failed, and a 5xx
   // that was not JSON (a proxy's error page), voided the reservation and gave
   // the whole budget back (reported privately 2026-12-01).
-  const tookSpend = method === 'POST' && /^\/wallets\/[^/]+\/(send|sign)(\?|$)/.test(path) && (res.status < 400 || res.status >= 500);
+  const tookSpend = route !== null && (res.status < 400 || res.status >= 500);
   const bodyFailed = (e: unknown): Error => {
     const err = e instanceof Error ? e : new Error(String(e));
     if (!tookSpend) return err;
+    if (route === 'x402') return markMaybeLive(new Error(`${err.message} The AgentWallet API host had already answered ${path} with HTTP ${res.status}, so the request reached it and ${x402Unknown}.`));
     return markMaybeLive(new Error(`${err.message} The AgentWallet API host had already answered ${path} with HTTP ${res.status}, so the request reached it and a transaction may be live; the spend stays counted. Check the wallet's history before retrying.`));
   };
   let text: string;
@@ -1657,10 +1725,11 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     // Until 1.14.10 every non-2xx voided, and a 500 that carried the
     // transaction hash in its body restored the whole budget and dropped
     // the hash (reported privately 2026-11-02).
-    if (method === 'POST' && /^\/wallets\/[^/]+\/(send|sign)(\?|$)/.test(path)) {
+    if (route === 'x402' && res.status >= 500) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} after taking the request, so ${x402Unknown}.`));
+    if (route === 'spend') {
       const d = data as { tx_hash?: unknown; signature?: unknown };
       const hash = looksLikeTxHash(d?.tx_hash) ? d.tx_hash : typeof d?.signature === 'string' && /^[1-9A-HJ-NP-Za-km-z]{43,120}$/.test(d.signature) ? d.signature : null;
-      if (hash) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} but reported a transaction (${hash}), so the spend is live and stays counted; check the wallet's history before retrying.`));
+      if (hash) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} but reported a transaction (${hash}), so the spend is live and stays counted; check the wallet's history before retrying.`), String(hash));
       if (res.status >= 500) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} after taking the request; whether the custodian broadcast is unknown, so the spend stays counted. Check the wallet's history before retrying.`));
     }
     throw new Error(error);
@@ -2108,6 +2177,10 @@ const signedPayments = new Map<string, {
   resource: string; // wallet|resource|method|body: one live authorization per resource, on any chain, unless fresh_authorization (rounds 3 and 8)
   amount: string; signedAt: number; chainId: number;
   ledgerSeq: number | null; // the ledger line this authorization was reserved on, so a re-send settles the same spend
+  // A broadcast transfer that failed after it may have gone out and named no
+  // hash (1.14.39): there is no receipt to send again, and an identical call
+  // is refused until fresh_authorization, where it used to send a second transfer.
+  outcomeUnknown?: boolean;
 }>();
 /** The requirement and extensions a v2 server sends are echoed inside the payment header; nothing larger than this is signed. */
 const MAX_PAYMENT_ECHO_BYTES = 32 * 1024;
@@ -2373,6 +2446,7 @@ async function askHuman(lines: string[], timeoutMs: number): Promise<'accept' | 
  * Uses BigInt for precision — no floating-point errors.
  */
 function parseUnits(amount: string, decimals: number): string {
+  if (String(amount).length > 100) throw new Error('Invalid amount: more than 100 characters. Nothing was signed.'); // bounded before the conversion below (1.14.39)
   if (!/^\d+(\.\d+)?$/.test(amount)) {
     throw new Error(`Invalid amount "${String(amount).slice(0, 80)}". Must be a positive number (e.g. "0.1" or "100").`);
   }
@@ -2450,10 +2524,24 @@ const AddressSchema = z.string().regex(
   'Must be a 0x-prefixed 40-hex EVM address or a base58 Solana address'
 );
 
+/**
+ * The numbers a tool call names, bounded before any work is done on them
+ * (1.14.39). An amount had no length limit, and a string of millions of
+ * digits was turned into a big integer and written back out before anything
+ * refused it, which held the whole server for seconds to minutes. A uint256
+ * has at most 78 digits. A chain a spend names is a whole number above zero;
+ * where the chain is optional, 0 still means "the default", as it did.
+ */
+const AmountSchema = z.string().max(100, 'at most 100 characters');
+const RawValueSchema = z.string().max(78, 'at most 78 digits (a uint256 has no more)').regex(/^\d+$/, 'decimal integer string');
+const GasFieldSchema = z.string().max(78, 'at most 78 digits');
+const ChainIdSchema = z.number().int().positive('a chain id is a whole number above zero').max(Number.MAX_SAFE_INTEGER);
+const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole number above zero').max(Number.MAX_SAFE_INTEGER).optional();
+
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.38',
+    version: '1.14.39',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -2542,7 +2630,7 @@ tool(
     (anyLocalMode() ? 'In local mode this reports the key already configured; no wallet is created remotely.' : 'Private key is encrypted server-side and never exposed.'),
   {
     label: z.string().default('').describe('Friendly name for the wallet'),
-    chain_id: z.number().int().default(8453).describe('Default chain ID (1=Ethereum, 8453=Base, 42161=Arbitrum, 10=Optimism, 137=Polygon, 43114=Avalanche, 56=BSC, 7777777=Zora, 369=PulseChain, 900=Solana, 901=Solana Devnet)'),
+    chain_id: ChainIdSchema.default(8453).describe('Default chain ID (1=Ethereum, 8453=Base, 42161=Arbitrum, 10=Optimism, 137=Polygon, 43114=Avalanche, 56=BSC, 7777777=Zora, 369=PulseChain, 900=Solana, 901=Solana Devnet)'),
   },
   async ({ label, chain_id }) => {
     const data = await api('/wallets', 'POST', { label, chain_id });
@@ -2586,7 +2674,7 @@ tool(
     'Returns balance in both wei (or lamports for Solana) and human-readable format.',
   {
     wallet_id: z.number().int().describe('Wallet ID'),
-    chain_id: z.number().int().optional().describe('Chain ID to check (defaults to wallet\'s default chain)'),
+    chain_id: OptionalChainIdSchema.describe('Chain ID to check (defaults to wallet\'s default chain)'),
   },
   async ({ wallet_id, chain_id }) => {
     const params = chain_id ? `?chain_id=${chain_id}` : '';
@@ -2606,12 +2694,12 @@ tool(
   {
     wallet_id: z.number().int().describe('Wallet ID'),
     to: AddressSchema.describe('Destination address (0x-prefixed for EVM, Base58 for Solana)'),
-    chain_id: z.number().int().optional().describe('Chain ID (defaults to wallet\'s default)'),
-    value: z.string().regex(/^\d+$/, 'decimal integer string').default('0').describe('Value in wei/lamports (decimal integer string; no hex, no decimals)'),
+    chain_id: OptionalChainIdSchema.describe('Chain ID (defaults to wallet\'s default)'),
+    value: RawValueSchema.default('0').describe('Value in wei/lamports (decimal integer string; no hex, no decimals)'),
     data: z.string().regex(/^(0x([0-9a-fA-F]{2})*)?$/, '0x-prefixed even-length hex').default('').describe('Hex-encoded calldata (0x-prefixed) for EVM contract calls'),
-    gas_limit: z.string().optional().describe('Gas limit — EVM only (auto-estimated if omitted)'),
-    max_fee: z.string().optional().describe('Max fee per gas in wei — EVM only (auto if omitted)'),
-    priority_fee: z.string().optional().describe('Max priority fee per gas in wei — EVM only (auto if omitted)'),
+    gas_limit: GasFieldSchema.optional().describe('Gas limit, EVM only (auto-estimated if omitted)'),
+    max_fee: GasFieldSchema.optional().describe('Max fee per gas in wei, EVM only (auto if omitted)'),
+    priority_fee: GasFieldSchema.optional().describe('Max priority fee per gas in wei, EVM only (auto if omitted)'),
     token_mint: z.string().optional().describe('SPL token mint address — Solana only (for SPL token transfers)'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('SPL token decimals, Solana only (6 for USDC)'),
   },
@@ -2662,12 +2750,12 @@ tool(
   {
     wallet_id: z.number().int().describe('Wallet ID'),
     to: AddressSchema.describe('Destination address (0x-prefixed for EVM, Base58 for Solana)'),
-    chain_id: z.number().int().optional().describe('Chain ID (defaults to wallet\'s default)'),
-    value: z.string().regex(/^\d+$/, 'decimal integer string').default('0').describe('Value in wei/lamports (decimal integer string; no hex, no decimals)'),
+    chain_id: OptionalChainIdSchema.describe('Chain ID (defaults to wallet\'s default)'),
+    value: RawValueSchema.default('0').describe('Value in wei/lamports (decimal integer string; no hex, no decimals)'),
     data: z.string().regex(/^(0x([0-9a-fA-F]{2})*)?$/, '0x-prefixed even-length hex').default('').describe('Hex-encoded calldata (0x-prefixed) for EVM contract calls'),
-    gas_limit: z.string().optional().describe('Gas limit — EVM only (auto-estimated if omitted)'),
-    max_fee: z.string().optional().describe('Max fee per gas in wei — EVM only (auto if omitted)'),
-    priority_fee: z.string().optional().describe('Max priority fee per gas in wei — EVM only (auto if omitted)'),
+    gas_limit: GasFieldSchema.optional().describe('Gas limit, EVM only (auto-estimated if omitted)'),
+    max_fee: GasFieldSchema.optional().describe('Max fee per gas in wei, EVM only (auto if omitted)'),
+    priority_fee: GasFieldSchema.optional().describe('Max priority fee per gas in wei, EVM only (auto if omitted)'),
     token_mint: z.string().optional().describe('SPL token mint address — Solana only (for SPL token transfers)'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('SPL token decimals, Solana only (6 for USDC)'),
   },
@@ -2718,8 +2806,8 @@ tool(
   {
     wallet_id: z.number().int().describe('Wallet ID to send from'),
     to: AddressSchema.describe('Destination address (0x-prefixed for EVM, Base58 for Solana)'),
-    amount: z.string().describe('Amount to send in human-readable format (e.g. "0.1" for 0.1 ETH)'),
-    chain_id: z.number().int().describe('Chain ID (1=Ethereum, 8453=Base, 42161=Arbitrum, 10=Optimism, 137=Polygon, 43114=Avalanche, 56=BSC, 7777777=Zora, 369=PulseChain, 900=Solana, 901=Solana Devnet)'),
+    amount: AmountSchema.describe('Amount to send in human-readable format (e.g. "0.1" for 0.1 ETH)'),
+    chain_id: ChainIdSchema.describe('Chain ID (1=Ethereum, 8453=Base, 42161=Arbitrum, 10=Optimism, 137=Polygon, 43114=Avalanche, 56=BSC, 7777777=Zora, 369=PulseChain, 900=Solana, 901=Solana Devnet)'),
   },
   async ({ wallet_id, to, amount, chain_id }) => {
     // Validate address format
@@ -2760,7 +2848,7 @@ tool(
   {
     wallet_id: z.number().int().describe('Wallet ID to check'),
     token: z.string().describe('Token address (0x-prefixed ERC-20 contract for EVM, Base58 mint for Solana)'),
-    chain_id: z.number().int().describe('Chain ID to check on'),
+    chain_id: ChainIdSchema.describe('Chain ID to check on'),
     decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Taken from the response or the token contract when omitted'),
   },
   async ({ wallet_id, token, chain_id, decimals }) => {
@@ -2813,8 +2901,8 @@ tool(
     wallet_id: z.number().int().describe('Wallet ID to send from'),
     token: z.string().describe('Token address (0x-prefixed ERC-20 contract for EVM, Base58 mint for Solana)'),
     to: AddressSchema.describe('Recipient address (0x-prefixed for EVM, Base58 for Solana)'),
-    amount: z.string().describe('Amount in human-readable format (e.g. "100" for 100 USDC)'),
-    chain_id: z.number().int().describe('Chain ID'),
+    amount: AmountSchema.describe('Amount in human-readable format (e.g. "100" for 100 USDC)'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
     decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Resolved from the registry or the token contract when omitted; if given, it must match'),
   },
   async ({ wallet_id, token, to, amount, chain_id, decimals: givenDecimals }) => {
@@ -2868,7 +2956,7 @@ tool(
     'Returns the raw hex result. Does not cost gas or modify state. ' +
     'Useful for reading on-chain data like token balances, prices, positions.',
   {
-    chain_id: z.number().int().describe('Chain ID'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
     to: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Contract address'),
     data: z.string().describe('ABI-encoded calldata (0x-prefixed hex)'),
   },
@@ -2893,8 +2981,8 @@ tool(
     wallet_id: z.number().int().describe('Wallet ID'),
     token: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('ERC-20 token contract address'),
     spender: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Contract address to approve as spender'),
-    amount: z.string().describe('Amount to approve in human-readable format (e.g. "1000"); "max" means unlimited and is refused unless the operator allowed it'),
-    chain_id: z.number().int().describe('Chain ID'),
+    amount: AmountSchema.describe('Amount to approve in human-readable format (e.g. "1000"); "max" means unlimited and is refused unless the operator allowed it'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
     decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Resolved from the registry or the token contract when omitted; if given, it must match'),
   },
   async ({ wallet_id, token, spender, amount, chain_id, decimals: givenDecimals }) => {
@@ -2945,7 +3033,7 @@ tool(
     wallet_id: z.number().int().describe('Wallet ID (used to determine the owner address)'),
     token: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('ERC-20 token contract address'),
     spender: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Spender contract address to check'),
-    chain_id: z.number().int().describe('Chain ID'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
     decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Resolved from the registry or the token contract when omitted; if given, it must match'),
   },
   async ({ wallet_id, token, spender, chain_id, decimals: givenDecimals }) => {
@@ -2991,8 +3079,8 @@ tool(
     'Specify amount in human-readable format (e.g. "0.5" for 0.5 ETH).',
   {
     wallet_id: z.number().int().describe('Wallet ID'),
-    amount: z.string().describe('Amount to wrap in human-readable format (e.g. "0.5")'),
-    chain_id: z.number().int().describe('Chain ID'),
+    amount: AmountSchema.describe('Amount to wrap in human-readable format (e.g. "0.5")'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
   },
   async ({ wallet_id, amount, chain_id }) => {
     if (isSolanaChain(chain_id)) {
@@ -3030,8 +3118,8 @@ tool(
     'Specify amount in human-readable format (e.g. "0.5" for 0.5 WETH).',
   {
     wallet_id: z.number().int().describe('Wallet ID'),
-    amount: z.string().describe('Amount to unwrap in human-readable format (e.g. "0.5")'),
-    chain_id: z.number().int().describe('Chain ID'),
+    amount: AmountSchema.describe('Amount to unwrap in human-readable format (e.g. "0.5")'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
   },
   async ({ wallet_id, amount, chain_id }) => {
     if (isSolanaChain(chain_id)) {
@@ -3095,7 +3183,7 @@ tool(
     'Useful for discovering token details before transfers or approvals.',
   {
     token: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('ERC-20 token contract address'),
-    chain_id: z.number().int().describe('Chain ID'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
   },
   async ({ token, chain_id }) => {
     // A node serving another chain used to be swallowed by the three catch() calls below into name "Unknown" (round 6); it is an error.
@@ -3259,7 +3347,9 @@ async function signAuthorization(
   }, { 'X-AGW-SKIP-X402': 'true' })) as { signature?: string; error?: string };
   const sig = String(r?.signature || '');
   if (!/^0x[0-9a-fA-F]{130}$/.test(sig)) {
-    throw new Error(`x402: the wallet did not return a valid authorization signature${r?.error ? ` (${serverText(r.error)})` : ''}.`);
+    const err = new Error(`x402: the wallet did not return a valid authorization signature${r?.error ? ` (${serverText(r.error)})` : ''}.`);
+    // The hosted signer answered and what it did is not known; the local signer made nothing that left this process (1.14.39).
+    throw anyLocalMode() ? err : markMaybeLive(err);
   }
   return sig;
 }
@@ -3272,7 +3362,10 @@ async function signPermit2(walletId: number, chainId: number, auth: UptoPermit2A
     ...(approvalId ? { approval_id: approvalId } : {}),
   }, { 'X-AGW-SKIP-X402': 'true' })) as { signature?: string; error?: string };
   const sig = String(r?.signature || '');
-  if (!/^0x[0-9a-fA-F]{130}$/.test(sig)) throw new Error(`x402 upto: the wallet did not return a valid Permit2 signature${r?.error ? ` (${serverText(r.error)})` : ''}.`);
+  if (!/^0x[0-9a-fA-F]{130}$/.test(sig)) {
+    const err = new Error(`x402 upto: the wallet did not return a valid Permit2 signature${r?.error ? ` (${serverText(r.error)})` : ''}.`);
+    throw anyLocalMode() ? err : markMaybeLive(err); // as signAuthorization (1.14.39)
+  }
   return sig;
 }
 
@@ -3322,7 +3415,7 @@ tool(
         'endpoint redirects to a different origin they are dropped, not forwarded.',
     ),
     body: z.string().optional().describe('Optional request body for POST/PUT requests'),
-    max_payment: z.string().optional().describe(
+    max_payment: AmountSchema.optional().describe(
       'Maximum payment in human-readable format (e.g. "1.00" for 1 USDC). ' +
         'Lowers the operator\'s AGENTWALLET_MAX_AUTOPAY ceiling (default "1") for this one call; ' +
         'it can never raise it, and a value above the ceiling is ignored and reported as max_payment_ignored.',
@@ -3739,6 +3832,13 @@ tool(
         requested_amount: amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
       });
     }
+    if (cachedAuth && cachedAuth.outcomeUnknown && cachedAuth.until > Date.now()) {
+      return jsonResponse({
+        status: 402, payment_required: true, payment_made: false, earlier_payment_outcome: 'unknown',
+        error: `A transfer of ${cachedAuth.amount} on chain ${cachedAuth.chainId} was sent to the signer for this resource ${Math.round((Date.now() - cachedAuth.signedAt) / 1000)} s ago and failed after it may have gone out, so whether it is on chain is unknown. It stays counted against the budgets, and nothing more is paid for this resource on an identical call. Check the wallet's history first: only if that transfer did not go out, call pay_x402 with fresh_authorization=true to pay again.`,
+        requested_amount: amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
+      });
+    }
     if (!(cachedAuth && cachedAuth.until > Date.now()) && !fresh_authorization) {
       // One live authorization per resource. A paywall that answers every call with
       // a slightly different requirement (amount 999999, 999998, ...) used to harvest
@@ -3749,7 +3849,9 @@ tool(
         const [, live] = other;
         return jsonResponse({
           status: 402, payment_required: true, payment_made: false,
-          error: Number.isFinite(live.until)
+          error: live.outcomeUnknown
+            ? `A transfer of ${live.amount} on chain ${live.chainId} was sent to the signer for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago and failed after it may have gone out, so whether it is on chain is unknown; the endpoint's requirement has changed since (amount, recipient, asset, scheme or chain). Nothing more is paid for this resource. Check the wallet's history first: only fresh_authorization=true pays this resource again.`
+            : Number.isFinite(live.until)
             ? `This resource already holds a live authorization signed ${Math.round((Date.now() - live.signedAt) / 1000)} s ago for ${live.amount} on chain ${live.chainId} (the endpoint's requirement changed between answers: amount, recipient, asset, scheme, chain or facilitator). It is re-sent by calling pay_x402 again with the same arguments once the endpoint asks for the same requirement. Nothing more is signed for this resource until that authorization expires.`
             : `A transfer of ${live.amount} on chain ${live.chainId} was broadcast for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago (tx ${live.txHash}) and the endpoint has not answered it with the resource; its requirement has changed since (amount, recipient, asset, scheme or chain). The transfer is on chain and does not expire, so nothing more is paid for this resource: calling pay_x402 again with the same arguments re-sends that hash once the endpoint asks for the same requirement. Only fresh_authorization=true pays this resource again.`,
           live_authorization: { amount: live.amount, chain_id: live.chainId, valid_until: Number.isFinite(live.until) ? new Date(live.until).toISOString() : null, tx_hash: live.txHash, payer: live.payer },
@@ -3839,22 +3941,52 @@ tool(
         headerName = h.name;
         paymentHeader = h.value;
       } else {
+        const receiptHeader = (hash: string): string => Buffer.from(JSON.stringify({ x402Version, scheme: option.scheme, network: option.network, payload: { txHash: hash } })).toString('base64');
         let txResult: Record<string, unknown>;
-        if (isSolanaChain(chainId)) {
-          // skip: a metered 402 from the API host on this send surfaces as the documented
-          // error instead of an auto-payment hidden inside the pay_x402 result (round 8).
-          txResult = (await api(`/wallets/${wallet_id}/send`, 'POST', tokenAddress
-            ? { to: option.payTo, value: rawAmount, token_mint: tokenAddress, token_decimals: trustedDecimals, chain_id: chainId }
-            : { to: option.payTo, value: rawAmount, chain_id: chainId }, skipCtx)) as Record<string, unknown>;
-        } else if (tokenAddress) {
-          const calldata = '0xa9059cbb' + padAddress(option.payTo) + encodeUint256(rawAmount);
-          txResult = (await api(`/wallets/${wallet_id}/send`, 'POST', { to: tokenAddress, value: '0', data: calldata, chain_id: chainId }, skipCtx)) as Record<string, unknown>;
-        } else {
-          txResult = (await api(`/wallets/${wallet_id}/send`, 'POST', { to: option.payTo, value: rawAmount, data: '', chain_id: chainId }, skipCtx)) as Record<string, unknown>;
+        try {
+          if (isSolanaChain(chainId)) {
+            // skip: a metered 402 from the API host on this send surfaces as the documented
+            // error instead of an auto-payment hidden inside the pay_x402 result (round 8).
+            txResult = (await api(`/wallets/${wallet_id}/send`, 'POST', tokenAddress
+              ? { to: option.payTo, value: rawAmount, token_mint: tokenAddress, token_decimals: trustedDecimals, chain_id: chainId }
+              : { to: option.payTo, value: rawAmount, chain_id: chainId }, skipCtx)) as Record<string, unknown>;
+          } else if (tokenAddress) {
+            const calldata = '0xa9059cbb' + padAddress(option.payTo) + encodeUint256(rawAmount);
+            txResult = (await api(`/wallets/${wallet_id}/send`, 'POST', { to: tokenAddress, value: '0', data: calldata, chain_id: chainId }, skipCtx)) as Record<string, unknown>;
+          } else {
+            txResult = (await api(`/wallets/${wallet_id}/send`, 'POST', { to: option.payTo, value: rawAmount, data: '', chain_id: chainId }, skipCtx)) as Record<string, unknown>;
+          }
+        } catch (e) {
+          // A transfer that failed after it may have gone out is remembered
+          // for this purchase (1.14.39). Only a send that answered with
+          // success was, so after a failure that left the transfer possibly
+          // live (a 5xx that named the hash, a host or node that stopped
+          // answering) an identical call sent a second transfer, and the
+          // calls waiting behind the first did the same. When the failure
+          // names the transaction, it is kept as the receipt and an identical
+          // call sends that hash again. When it names none, an identical call
+          // is refused until fresh_authorization. A receipt already held for
+          // this purchase is not replaced by an attempt with no hash.
+          if (isMaybeLive(e)) {
+            const known = maybeLiveTx(e);
+            const held = signedPayments.get(cacheKey);
+            if (known || !(held && held.until > Date.now() && held.txHash)) {
+              signedPayments.set(cacheKey, {
+                headerName, paymentHeader: known ? receiptHeader(known) : '', txHash: known, authorization: null, uptoAuth: null, payer: null, until: Infinity,
+                resource: resourceTag, amount, signedAt: Date.now(), chainId, ledgerSeq: null, ...(known ? {} : { outcomeUnknown: true }),
+              });
+            }
+            if (e instanceof Error) {
+              e.message += known
+                ? ` pay_x402 keeps ${known} as the receipt of this purchase: calling it again with the same arguments sends that hash to the endpoint and pays nothing more.`
+                : ` pay_x402 pays nothing more for this resource on an identical call: check the wallet's history first, and pass fresh_authorization=true only if the transfer did not go out.`;
+            }
+          }
+          throw e;
         }
         txHash = String(txResult.tx_hash || txResult.signature || '');
         if (!txHash) throw new Error('x402: the payment transaction returned no hash.');
-        paymentHeader = Buffer.from(JSON.stringify({ x402Version, scheme: option.scheme, network: option.network, payload: { txHash } })).toString('base64');
+        paymentHeader = receiptHeader(txHash);
       }
       if (!authorizationReused) {
         // A signed authorization stops being settleable when its window ends,
@@ -3886,6 +4018,14 @@ tool(
         if (permit2ApprovalTx !== null) {
           LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment was broadcast (tx ${permit2ApprovalTx || 'hash not reported'}); the payment was not signed after it: ${(e as Error).message}`);
           if (e instanceof Error) e.message += ` The Permit2 approval made for this payment was already broadcast (tx ${permit2ApprovalTx || 'hash not reported'}) and stands on chain for ${amount} ${tokenLabel}; its ledger line stays counted against the budget. approve_permit2 with amount 0 revokes it.`;
+        } else if (isMaybeLive(e)) {
+          // The hosted signer may have signed (1.14.39): no answer after the
+          // request went out, a redirect, a 5xx, a 2xx that could not be read
+          // or held no valid signature. Nothing reached this process, so
+          // nothing was handed to the endpoint, but the line stays counted
+          // as a send's does, and an approval handed over may be used.
+          LEDGER.settle(ledgerSeq, 'unknown', `the hosted signer may have signed this authorization; nothing was handed to the endpoint: ${(e as Error).message}`);
+          if (e instanceof Error) e.message += ` Nothing was handed to the endpoint. The payment's ledger line stays counted against the budgets${approvalUsed ? `, and approval ${approvalUsed} may have been used by the signer: check it with check_approval before asking for another` : ''}.`;
         } else LEDGER.void(ledgerSeq, (e as Error).message);
       }
       throw e;
@@ -4057,8 +4197,8 @@ tool(
   {
     wallet_id: z.number().int().describe('Wallet ID'),
     token: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('ERC-20 token address (e.g. USDC on Base)'),
-    chain_id: z.number().int().describe('Chain ID'),
-    amount: z.string().optional().describe('Allowance to grant in human units (e.g. "100"). Omit for unlimited.'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
+    amount: AmountSchema.optional().describe('Allowance to grant in human units (e.g. "100"). Omit for unlimited.'),
   },
   async ({ wallet_id, token, chain_id, amount }) => {
     if (isSolanaChain(chain_id)) throw new Error('Permit2 is an EVM contract; there is nothing to approve on Solana.');
@@ -4081,7 +4221,7 @@ tool(
     'A warning for the caller to weigh, never a block.',
   {
     token: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('ERC-20 token contract address'),
-    chain_id: z.number().int().describe('Chain ID'),
+    chain_id: ChainIdSchema.describe('Chain ID'),
   },
   async ({ token, chain_id }) => {
     if (!envSwitch('AGENTWALLET_TOKEN_RISK', true)) {
@@ -4198,12 +4338,12 @@ tool(
     wallet_id: z.number().int().describe('Wallet ID to receive payments'),
     name: z.string().describe('Human-readable paywall name (e.g. "Premium API Access")'),
     description: z.string().default('').describe('Description shown in the 402 response'),
-    amount: z.string().describe('Price in human-readable format (e.g. "0.01" for 0.01 USDC)'),
+    amount: AmountSchema.describe('Price in human-readable format (e.g. "0.01" for 0.01 USDC)'),
     token_type: z.enum(['erc20', 'spl', 'native']).default('erc20').describe('"erc20" for EVM stablecoins, "spl" for Solana SPL tokens, "native" for ETH/SOL/POL/etc.'),
     token_address: z.string().default('').describe('Token contract address (ERC-20 for EVM, SPL mint Base58 for Solana). Required if token_type is "erc20" or "spl". Use get_chains to find stablecoin addresses.'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Defaults to the chain native decimals for "native", else 6 (USDC); set it for any other token'),
     token_name: z.string().default('USDC').describe('Token display name (e.g. "USDC", "ETH")'),
-    chain_id: z.number().int().default(8453).describe('Chain ID for payments (8453=Base, 1=Ethereum, etc.)'),
+    chain_id: ChainIdSchema.default(8453).describe('Chain ID for payments (8453=Base, 1=Ethereum, etc.)'),
     resource_url: z.string().url().describe('URL of the protected resource to serve after payment verification'),
     resource_mime: z.string().default('application/json').describe('MIME type of the resource (e.g. "application/json", "text/plain")'),
   },
@@ -4276,7 +4416,7 @@ tool(
     paywall_id: z.number().int().describe('Paywall ID to update'),
     name: z.string().optional().describe('New paywall name'),
     description: z.string().optional().describe('New description'),
-    amount: z.string().optional().describe('New price in human-readable format (e.g. "0.05")'),
+    amount: AmountSchema.optional().describe('New price in human-readable format (e.g. "0.05")'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Read from the paywall itself when omitted'),
     resource_url: z.string().url().optional().describe('New resource URL'),
     resource_mime: z.string().optional().describe('New MIME type'),
@@ -4472,6 +4612,7 @@ tool(
     const appr = POL().approval;
     let withinCap: boolean | null = null;
     let human: string | null = null;
+    let rentLamports: string | null = null;
     if (trustedDecimals !== null) {
       withinCap = isWithinCap(rawAmount, trustedDecimals, cap);
       const a18 = rawToUnits(rawAmount, trustedDecimals);
@@ -4505,10 +4646,27 @@ tool(
         method: option.scheme === 'upto' ? 'permit2' : 'eip3009',
       });
       if (!v.ok) refusals.push(v.reason);
+      // An SPL payment to a recipient with no token account for the mint
+      // creates one, and its rent is SOL the policy counts or refuses as a
+      // line of its own. pay_x402 judges that line when it sends; the quote
+      // judged the token line alone and answered would_pay for a payment
+      // the rent line then refused (until 1.14.39). The quote now makes the
+      // reading pay_x402 makes, from the mint and the recipient.
+      if (isSolanaChain(chainId) && tokenAddress && refusals.length === 0) {
+        try {
+          const d = await describeSend({ to: String(option.payTo), value: rawAmount, token_mint: tokenAddress, token_decimals: trustedDecimals, chain_id: chainId }, chainId);
+          for (const line of spendInputsOf(d, chainId, 'quote_x402', '?', { host, resource: authorizationResource(url) }).filter(i => i.method === 'rent')) {
+            rentLamports = line.raw;
+            const rv = spendVerdict(line);
+            if (!rv.ok) refusals.push(rv.reason);
+          }
+        } catch (e) { refusals.push((e as Error).message); }
+      }
     }
     return jsonResponse({
       status: 402, payment_required: true, x402_version: Number(info.x402Version) || 1, host,
       would_pay: refusals.length === 0, refusals,
+      ...(rentLamports ? { token_account_rent: `The recipient has no token account for this mint, so the payment also pays ${formatUnits(rentLamports, nativeDecimals(chainId))} ${assetLabel(chainId, '')} of rent to create it.` } : {}),
       requires_human_approval: human,
       amount, token: tokenLabel, token_address: tokenAddress || null, scheme: serverText(option.scheme), network: serverText(option.network), chain_id: chainId, pay_to: serverText(option.payTo),
       amount_is_maximum: option.scheme === 'upto', per_payment_cap: cap, within_cap: withinCap,
@@ -4621,9 +4779,9 @@ tool(
   {
     wallet_id: z.number().int().describe('Wallet ID (ignored in local mode)'),
     to: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Destination address'),
-    value: z.string().default('0').describe('Native amount in human units (e.g. "0.01" ETH)'),
+    value: AmountSchema.default('0').describe('Native amount in human units (e.g. "0.01" ETH)'),
     data: z.string().optional().describe('Optional calldata (0x-prefixed hex)'),
-    chain_id: z.number().int().describe('EVM chain ID'),
+    chain_id: ChainIdSchema.describe('EVM chain ID'),
   },
   async ({ wallet_id, to, value, data, chain_id }) => {
     if (isSolanaChain(chain_id)) throw new Error('simulate_transaction is EVM-only.');
