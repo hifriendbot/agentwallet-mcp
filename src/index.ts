@@ -1549,7 +1549,6 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     reservedChain = chainId;
     const d = await describeSend(body, chainId);
     assertSendTarget(d, chainId);
-    if (!anyLocalMode()) await assertNotHostedSelfCall(m[1], body, chainId); // the local signer asks this itself (selfCallRefusal)
     // The signer reads the recipient's token account again when it builds the
     // send. It is handed the rent this reservation counted, and refuses to
     // create an account on more (1.14.16).
@@ -1570,6 +1569,11 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // stops the call before the signer is reached. The throw is inside this
     // try, so what was reserved is voided: nothing left the process.
     if (method !== 'GET') assertToolCallLive(m ? 'the request reached the signer' : 'the request was sent');
+    // Asked after the policy has judged and reserved the call, so a refusal
+    // the policy makes is made with no request to the API host; the read
+    // this makes is the first one. A throw here voids what was reserved.
+    // The local signer asks the same of its own address (selfCallRefusal).
+    if (method === 'POST' && m && body && signsTx && reservedChain !== null && !anyLocalMode()) await assertNotHostedSelfCall(m[1], body, reservedChain);
     const out = await apiInner(path, method, body, extraHeaders, local);
     // A custodian that answers with a chain other than the one it was asked
     // for executed somewhere the ledger did not count; the line cannot be
