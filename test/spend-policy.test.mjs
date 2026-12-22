@@ -943,7 +943,7 @@ const splApi = createServer((req, res) => {
   req.on('end', () => {
     if (req.method === 'POST') splPosts.push({ path: req.url, body: JSON.parse(raw || '{}') });
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(req.method === 'POST' ? { signature: FAKE_SIG } : { ok: true }));
+    res.end(JSON.stringify(req.method === 'POST' ? { signature: FAKE_SIG } : { ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => splApi.listen(0, '127.0.0.1', r));
@@ -1140,7 +1140,7 @@ const nftApi = createServer((req, res) => {
   req.on('end', () => {
     if (req.method === 'POST') nftPosts.push({ path: req.url, body: JSON.parse(raw || '{}') });
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'cd'.repeat(32) } : { ok: true }));
+    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'cd'.repeat(32) } : { ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => nftApi.listen(0, '127.0.0.1', r));
@@ -1277,7 +1277,7 @@ const permitApi = createServer((req, res) => {
   req.on('end', () => {
     if (req.method === 'POST') permitPosts.push({ path: req.url, body: JSON.parse(raw || '{}') });
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'ef'.repeat(32) } : { ok: true }));
+    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'ef'.repeat(32) } : { ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => permitApi.listen(0, '127.0.0.1', r));
@@ -1431,7 +1431,7 @@ const b10Api = createServer((req, res) => {
   req.on('end', () => {
     const body = JSON.parse(raw || '{}');
     const json = (code, obj) => { res.statusCode = code; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(obj)); };
-    if (req.method !== 'POST') return json(200, { ok: true });
+    if (req.method !== 'POST') return json(200, { ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' });
     if (req.url.startsWith('/eth-call')) return json(200, { result: '0x' + word(18) }); // decimals() of a vault or pool the registry does not know
     if (b10Mode === '402') {
       if (req.headers['x-agw-skip-x402']) { b10Sends.push({ path: req.url, body, autopay: true }); return setTimeout(() => json(200, { tx_hash: '0x' + 'cd'.repeat(32) }), 300); }
@@ -1708,7 +1708,7 @@ const ucApi = createServer((req, res) => {
   req.on('end', () => {
     if (req.method === 'POST' && req.url.startsWith('/wallets/')) ucSends.push({ path: req.url, body: JSON.parse(raw || '{}') });
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'ab'.repeat(32), chain_id: 8453 } : { ok: true }));
+    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'ab'.repeat(32), chain_id: 8453 } : { ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => ucApi.listen(0, '127.0.0.1', r));

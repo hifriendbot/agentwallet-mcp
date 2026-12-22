@@ -313,7 +313,7 @@ const tokenHost = createServer((req, res) => {
       if (body.data === '0x95d89b41') return res.end(JSON.stringify({ result: abiString(`US${RLO}DC${CSI8}`) }));
       if (body.data === '0x313ce567') return res.end(JSON.stringify({ result: '0x' + word('6') }));
     }
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => tokenHost.listen(0, '127.0.0.1', r));
@@ -370,7 +370,7 @@ async function meteredApi(accept) {
         seen.signs.push(body);
         return res.end(JSON.stringify({ success: true, signed_tx: '0xdead', chain_id: 8453 }));
       }
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
     });
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));

@@ -398,7 +398,7 @@ const apiP = createServer((req, res) => {
       if (metered.failRetry) { res.statusCode = 500; return res.end(JSON.stringify({ error: 'backend unavailable' })); }
       return res.end(JSON.stringify({ success: true, signed_tx: '0xdead', chain_id: CHAIN }));
     }
-    res.end(JSON.stringify({ ok: true }));
+    res.end(JSON.stringify({ ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => apiP.listen(0, '127.0.0.1', r));

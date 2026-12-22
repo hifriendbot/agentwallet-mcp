@@ -103,7 +103,7 @@ async function meteredApi(accept) {
         seen.signs.push(body);
         return res.end(JSON.stringify({ success: true, signed_tx: '0xdead', chain_id: 8453 }));
       }
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
     });
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
@@ -402,7 +402,7 @@ const apiD = createServer((req, res) => {
   req.on('end', () => {
     if (req.method === 'POST' && req.url.startsWith('/wallets/')) sends.push({ path: req.url, body: JSON.parse(raw || '{}') });
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'ab'.repeat(32), chain_id: 8453 } : { ok: true }));
+    res.end(JSON.stringify(req.method === 'POST' ? { success: true, tx_hash: '0x' + 'ab'.repeat(32), chain_id: 8453 } : { ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
   });
 });
 await new Promise((r) => apiD.listen(0, '127.0.0.1', r));

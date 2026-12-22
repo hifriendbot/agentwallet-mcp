@@ -109,7 +109,7 @@ async function meteredApi(accept) {
         seen.signs.push(body);
         return res.end(JSON.stringify({ success: true, signed_tx: '0xdead', chain_id: 8453 }));
       }
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
     });
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
@@ -143,7 +143,7 @@ async function custodian({ allowance = 0n, resetSend = false } = {}) {
       }
       if (req.method === 'POST' && req.url === '/wallets/1/x402/authorize') { seen.authorize.push(body); return res.end(JSON.stringify({ signature: SIG })); }
       if (req.method === 'POST' && req.url === '/wallets/1/x402/permit2') { seen.permit2.push(body); return res.end(JSON.stringify({ signature: SIG })); }
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, id: 1, address: '0x9999999999999999999999999999999999999998' }));
     });
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));

@@ -452,8 +452,9 @@ export function permit2AddressFor(chainId: number): string { return PERMIT2_BY_C
    contract that declines decimals() is a Permit2 call on a deployment this
    table does not know, and is refused rather than let through as "a router"
    (2026-10-04 audit). approve, permit (2 shapes), transferFrom (2), lockdown,
-   permitTransferFrom (2), permitWitnessTransferFrom (2), invalidateNonces/UnorderedNonces. */
-const PERMIT2_SELECTORS = new Set(['87517c45', '2b67b570', '2a2d80d1', '36c78516', '0d58b1db', 'cc53287f', '30f28b7a', 'edd9444b', '137c29fe', 'fe8ec1a7', '3ff9dcb1', '65d9723c']);
+   permitTransferFrom (2), permitWitnessTransferFrom (2), invalidateNonces/UnorderedNonces, and
+   permitBatch, the name a contract that forwards to Permit2 gives the batch (1.14.40). */
+const PERMIT2_SELECTORS = new Set(['87517c45', '2b67b570', '2a2d80d1', '002a3e3a', '36c78516', '0d58b1db', 'cc53287f', '30f28b7a', 'edd9444b', '137c29fe', 'fe8ec1a7', '3ff9dcb1', '65d9723c']);
 /* ERC-721 / ERC-1155 approvals and transfers. A collection declines decimals()
    and so read as "not a token" to the cap, which let setApprovalForAll to an
    attacker through uncapped (2026-10-04 round 2, verified on a live
@@ -966,16 +967,27 @@ export function feeCapWei(): bigint {
  * blob prices, was outside it (until 1.14.35).
  */
 const OP_STACK_CHAINS = new Set([10, 8453, 7777777]);
+/**
+ * The built-in chains that are known to take no L1 data fee beside gas. Any
+ * other chain is one the operator added, and it is asked for the fee oracle
+ * itself: until 1.14.40 only the three chains above were, so on an OP Stack
+ * chain the operator added the data fee counted as zero.
+ */
+const NO_L1_FEE_CHAINS = new Set([1, 56, 137, 369, 42161, 43114]);
+/** Mantle and its testnet: the oracle answers in ETH and the chain takes the fee in its own coin, at the rate the oracle's tokenRatio gives (1.14.40). */
+const L1_FEE_RATIO_CHAINS = new Set([5000, 5003]);
 /** The fee oracle every OP Stack chain deploys at this address. */
 const OP_GAS_PRICE_ORACLE: Address = '0x420000000000000000000000000000000000000F';
 const OP_ORACLE_ABI = parseAbi([
   'function getL1FeeUpperBound(uint256 unsignedTxSize) view returns (uint256)',
   'function getL1Fee(bytes data) view returns (uint256)',
+  'function tokenRatio() view returns (uint256)',
 ]);
 
 /**
  * The L1 data fee of a transaction on an OP Stack chain, read from the
- * chain's fee oracle before anything is signed; 0 on every other chain. The
+ * chain's fee oracle before anything is signed; null on a chain that has none.
+ * A chain that is not built in is asked too (1.14.40). The
  * figure asked for is the oracle's upper bound for a transaction of this
  * size, which assumes the bytes do not compress at all; a chain whose oracle
  * has no such reading is asked for its estimate of these bytes. Either is the
@@ -987,8 +999,8 @@ async function l1DataFee(
   chainId: number,
   pub: PublicClient,
   tx: { to: Address; value: bigint; data?: Hex; gas: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint; gasPrice?: bigint },
-): Promise<bigint> {
-  if (!OP_STACK_CHAINS.has(chainId)) return 0n;
+): Promise<bigint | null> {
+  if (NO_L1_FEE_CHAINS.has(chainId)) return null;
   // The nonce is not known yet; the largest one that still fits four bytes stands in, so the size is never understated by it.
   const shared = { chainId, to: tx.to, value: tx.value, gas: tx.gas, nonce: 0xffffffff, ...(tx.data ? { data: tx.data } : {}) };
   const unsigned = tx.gasPrice !== undefined
@@ -1009,9 +1021,25 @@ async function l1DataFee(
     fee = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getL1FeeUpperBound', args: [BigInt((unsigned.length - 2) / 2)] }));
   } catch {
     // No upper-bound reading on this chain: ask for the estimate of these bytes.
-    fee = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getL1Fee', args: [unsigned] }));
+    try {
+      fee = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getL1Fee', args: [unsigned] }));
+    } catch (e) {
+      // On a chain that is not known to be an OP Stack one, a node may answer
+      // a call to an address with no code with an error. No code there means
+      // no oracle; anything else is a fee that could not be read.
+      if (OP_STACK_CHAINS.has(chainId)) throw e;
+      const code = await pub.getCode({ address: OP_GAS_PRICE_ORACLE });
+      if (code && code !== '0x') throw e;
+      return null;
+    }
   }
-  return fee ?? 0n;
+  if (fee === null) return OP_STACK_CHAINS.has(chainId) ? 0n : null;
+  if (L1_FEE_RATIO_CHAINS.has(chainId)) {
+    const ratio = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'tokenRatio' }));
+    if (ratio === null || ratio === 0n) throw new Error('the fee oracle gave no rate for the coin the fee is taken in');
+    fee *= ratio;
+  }
+  return fee;
 }
 
 /**
@@ -1128,7 +1156,7 @@ async function localSendGuarded(
   if (maxFeePerGas !== undefined && maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas > maxFeePerGas) maxPriorityFeePerGas = maxFeePerGas;
   const perGas = maxFeePerGas ?? gasPrice ?? 0n;
   // On an OP Stack chain the L1 data fee is part of what the send burns (1.14.35).
-  let l1Fee: bigint;
+  let l1Fee: bigint | null;
   try {
     l1Fee = await l1DataFee(chainId, pub, { to, value: valueWei, data, gas, maxFeePerGas, maxPriorityFeePerGas, gasPrice });
   } catch (e) {
@@ -1137,11 +1165,11 @@ async function localSendGuarded(
       `so the whole fee cannot be held to AGENTWALLET_MAX_FEE_NATIVE. Nothing was signed.`
     );
   }
-  const worst = gas * perGas + l1Fee;
+  const worst = gas * perGas + (l1Fee ?? 0n);
   const feeCap = feeCapWei();
   if (worst > feeCap) {
     throw new Error(
-      `Blocked by local guard: the transaction could burn up to ${formatUnits(worst, 18)} native in fees (gas ${gas} x ${formatUnits(perGas, 9)} gwei${l1Fee > 0n ? `, plus an L1 data fee of ${formatUnits(l1Fee, 18)}` : ''}), ` +
+      `Blocked by local guard: the transaction could burn up to ${formatUnits(worst, 18)} native in fees (gas ${gas} x ${formatUnits(perGas, 9)} gwei${l1Fee ? `, plus an L1 data fee of ${formatUnits(l1Fee, 18)}` : ''}), ` +
       `above AGENTWALLET_MAX_FEE_NATIVE (${formatUnits(feeCap, 18)}). A node answering an absurd fee or gas estimate is the usual cause; ` +
       `pass gas_limit / max_fee / priority_fee explicitly, or the operator can raise the cap.`
     );
@@ -1175,6 +1203,10 @@ async function localSendGuarded(
       ...base, gas, nonce, chainId,
       ...(gasPrice !== undefined ? { type: 'legacy' as const, gasPrice } : { type: 'eip1559' as const, maxFeePerGas: maxFeePerGas!, maxPriorityFeePerGas: maxPriorityFeePerGas! }),
     } as Parameters<typeof wallet.prepareTransactionRequest>[0]);
+    // The nonce, the second allowance reading and the preparation above wait
+    // on the node too. Asked here, with nothing left to wait for before the
+    // signature; a throw hands the nonce back (1.14.40).
+    assertToolCallLive('signing');
     signed = await wallet.signTransaction(request as Parameters<typeof wallet.signTransaction>[0]);
   } catch (e) {
     account.nonceManager!.reset({ address, chainId });
@@ -1206,7 +1238,7 @@ async function localSendGuarded(
     gas: gas.toString(),
     max_fee_per_gas: (maxFeePerGas ?? gasPrice ?? 0n).toString(),
     worst_case_fee: formatUnits(worst, 18),
-    ...(OP_STACK_CHAINS.has(chainId) ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
+    ...(l1Fee !== null ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
   };
 }
 
@@ -1246,11 +1278,11 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
     } catch (e) { return refuse('fee_estimate (the node did not quote a fee, so a send would stop here too)', e); }
   }
   // The L1 data fee of an OP Stack chain is part of the worst case, as on the send path (1.14.35).
-  let l1Fee: bigint;
+  let l1Fee: bigint | null;
   try { l1Fee = await l1DataFee(chainId, pub, { to, value: valueWei, data: data && data !== '0x' ? data : undefined, gas, maxFeePerGas: perGas, maxPriorityFeePerGas: perGas }); } catch (e) {
     return refuse('l1_data_fee (the chain charges an L1 data fee on top of gas and its fee oracle could not be read, so a send would stop here too)', e);
   }
-  const worst = gas * perGas + l1Fee;
+  const worst = gas * perGas + (l1Fee ?? 0n);
   const feeCap = feeCapWei();
   guards.fee_cap = worst > feeCap ? `would refuse: ${formatUnits(worst, 18)} > ${formatUnits(feeCap, 18)}` : 'ok';
   let balance: bigint;
@@ -1262,7 +1294,7 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
   return {
     ok: worst <= feeCap && covers, chain_id: chainId, from: account.address, to, value: valueWei.toString(), signed: false, broadcast: false,
     gas: gas.toString(), max_fee_per_gas: perGas.toString(), worst_case_fee: formatUnits(worst, 18), fee_cap: formatUnits(feeCap, 18),
-    ...(OP_STACK_CHAINS.has(chainId) ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
+    ...(l1Fee !== null ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
     native_balance: formatUnits(balance, 18), balance_covers_value_and_fee: covers,
     return_data: returnData.length > 2000 ? returnData.slice(0, 2000) + '…' : returnData, guards,
   };

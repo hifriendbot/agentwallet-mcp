@@ -354,6 +354,7 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
 const PERMIT2_OTHER: Record<string, string> = {
   '2a2d80d1': 'permit (batch)', '36c78516': 'transferFrom', '0d58b1db': 'transferFrom (batch)', cc53287f: 'lockdown',
   '30f28b7a': 'permitTransferFrom', edd9444b: 'permitTransferFrom (batch)', '137c29fe': 'permitWitnessTransferFrom', fe8ec1a7: 'permitWitnessTransferFrom (batch)',
+  '002a3e3a': 'permitBatch', // the name a contract that forwards to Permit2 gives the batch (1.14.40)
   '3ff9dcb1': 'invalidateUnorderedNonces', '65d9723c': 'invalidateNonces', // the two names were the wrong way round until 1.14.31; both were refused either way
 };
 /* Protocol calls the policy does not price but whose calldata names the
@@ -735,6 +736,8 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
       if (inner) return inner;
       continue;
     }
+    const forwarded = unlimitedPermit2Grant(call, to);
+    if (forwarded) return { ...forwarded, wrapped: `${forwarded.wrapped} It is one of ${calls.length} calls wrapped in a multicall.` };
     const layout = SPEND_LAYOUTS[s];
     if (!layout || layout.kind !== 'approval' || (layout.permit2Only && !isPermit2)) continue;
     const wordAt = (i: number): string => {
@@ -756,7 +759,14 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
   return null;
 }
 
-const PERMIT2_BATCH_SELECTOR = '2a2d80d1'; // permit(address,((address,uint160,uint48,uint48)[],address,uint256),bytes)
+/* The batch permit, by the name Permit2 gives it and by the name a contract
+   that forwards to Permit2 does (the Uniswap V4 position manager is one). The
+   arguments are the same. */
+const PERMIT2_BATCH_SELECTORS = new Set([
+  '2a2d80d1', // permit(address,((address,uint160,uint48,uint48)[],address,uint256),bytes)
+  '002a3e3a', // permitBatch(address,((address,uint160,uint48,uint48)[],address,uint256),bytes)
+]);
+const PERMIT2_SINGLE_SELECTOR = '2b67b570';
 const PERMIT2_BATCH_PARAMS = [
   { type: 'address' },
   { type: 'tuple', components: [{ type: 'tuple[]', components: [{ type: 'address' }, { type: 'uint160' }, { type: 'uint48' }, { type: 'uint48' }] }, { type: 'address' }, { type: 'uint256' }] },
@@ -785,10 +795,36 @@ function unlimitedGrantInPermitBatch(data: string, to: string): DescribedSend | 
     if (BigInt(entry[1] as bigint) < UNBOUNDED_APPROVAL) continue;
     return {
       kind: 'approval', to: spender, asset: String(entry[0]), raw: UINT256_MAX.toString(), decimals: 0, unbounded: true,
-      wrapped: `It is one of ${details.length} allowances in a Permit2 batch permit (selector 0x${PERMIT2_BATCH_SELECTOR}) sent to ${to}.`,
+      wrapped: `It is one of ${details.length} allowances in a Permit2 batch permit (selector ${data.slice(0, 10).toLowerCase()}) sent to ${to}.`,
     };
   }
   return null;
+}
+
+/**
+ * The unlimited Permit2 allowance a call grants through a signed permit,
+ * single or batch, whatever contract it is sent to; null when it is no such
+ * call or every amount is bounded. A contract that forwards to Permit2 takes
+ * the owner's signature in the same calldata and the allowance that results
+ * is the same standing one, so the default refusal covers it there as well.
+ * Until 1.14.40 both shapes were read only when the call named Permit2 itself.
+ */
+function unlimitedPermit2Grant(call: string, to: string): DescribedSend | null {
+  if (!/^0x[0-9a-fA-F]{8}/.test(call)) return null;
+  const s = call.slice(2, 10).toLowerCase();
+  if (PERMIT2_BATCH_SELECTORS.has(s)) return unlimitedGrantInPermitBatch(call, to);
+  if (s !== PERMIT2_SINGLE_SELECTOR) return null;
+  const layout = SPEND_LAYOUTS[s];
+  const wordAt = (i: number): string => {
+    const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
+    if (w.length !== 64) throw new Error(`calldata for ${layout.what} sent to ${to} is truncated (word ${i} has ${w.length / 2} bytes, expected 32); refused rather than passed with what it grants unread. Nothing was signed.`);
+    return w;
+  };
+  if (BigInt('0x' + wordAt(layout.amountIndex)) < UNBOUNDED_APPROVAL) return null;
+  return {
+    kind: 'approval', to: '0x' + wordAt(layout.toIndex).slice(24), asset: '0x' + wordAt(layout.tokenIndex!).slice(24), raw: UINT256_MAX.toString(), decimals: 0, unbounded: true,
+    wrapped: `It is ${layout.what} (selector 0x${s}) sent to ${to}, a contract that can pass it to Permit2.`,
+  };
 }
 
 /**
@@ -915,8 +951,11 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
     // permit were, while the batch was never read and went out (until
     // 1.14.38). It is read for that one thing here; a bounded batch passes as
     // before, and one that cannot be read is refused.
-    if (isPermit2 && !POLICY.path && data.slice(2, 10).toLowerCase() === PERMIT2_BATCH_SELECTOR && !unlimitedApprovalsAllowed()) {
-      const grant = unlimitedGrantInPermitBatch(data, to);
+    // Since 1.14.40 the same is asked of either permit sent to a contract
+    // that is not Permit2, which may forward it there; that holds under a
+    // policy too, where listing the contract does not open unlimited grants.
+    if (!(isPermit2 && POLICY.path) && !unlimitedApprovalsAllowed()) {
+      const grant = unlimitedPermit2Grant(data, to);
       if (grant) return grant;
     }
     // Every priced layout has returned by now; a Permit2 target here is a call
@@ -960,6 +999,8 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     const wrapped = multicallCalls(data, to);
     scan.push(data, ...(wrapped ?? []));
     for (const call of wrapped ?? [data]) {
+      const grant = unlimitedPermit2Grant(call, to); // a batch permit inside a listed contract's multicall (1.14.40)
+      if (grant) return grant;
       credits.push(...accountsNamedBy(call, to));
       // The token the call moves is read only where a list will be asked about it (1.14.35).
       if (POL().assets?.allow) moves.push(...assetsMovedBy(call, to));
@@ -1470,7 +1511,8 @@ function signerRoute(method: string, path: string): 'spend' | 'x402' | null {
  * through wherever an unpriced call passed. It is refused here on the same
  * terms: under a spend policy, and wherever an unlimited approval is refused.
  * The address comes from the API host, which holds the key; a read that
- * fails refuses, and an address is kept once it has been read.
+ * fails, or that names no usable address (1.14.40), refuses, and an address
+ * is kept once it has been read.
  */
 const hostedWalletAddress = new Map<string, string>();
 async function assertNotHostedSelfCall(walletId: string, body: Record<string, unknown>, chainId: number): Promise<void> {
@@ -1487,7 +1529,13 @@ async function assertNotHostedSelfCall(walletId: string, body: Record<string, un
       throw new Error(`The address of wallet ${serverText(walletId)} could not be read from the AgentWallet API host (${serverText((e as Error)?.message ?? e)}), so a call to the wallet's own address could not be ruled out; refused. Nothing was signed.`);
     }
     own = String(w?.address || w?.wallet_address || '');
-    if (/^0x[0-9a-fA-F]{40}$/.test(own)) hostedWalletAddress.set(walletId, own);
+    // A 2xx that names no usable address says nothing about whose address the
+    // call is sent to, so it refuses as a read that failed does. Until 1.14.40
+    // it was compared as it came, matched nothing, and the call went on.
+    if (!/^0x[0-9a-fA-F]{40}$/.test(own)) {
+      throw new Error(`The AgentWallet API host answered without a usable EVM address for wallet ${serverText(walletId)}, so a call to the wallet's own address could not be ruled out; refused. Nothing was signed.`);
+    }
+    hostedWalletAddress.set(walletId, own);
   }
   if (own.toLowerCase() !== to.toLowerCase()) return;
   throw new Error(`calldata sent to the wallet's own address (${to}) is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
@@ -1573,7 +1621,12 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // the policy makes is made with no request to the API host; the read
     // this makes is the first one. A throw here voids what was reserved.
     // The local signer asks the same of its own address (selfCallRefusal).
-    if (method === 'POST' && m && body && signsTx && reservedChain !== null && !anyLocalMode()) await assertNotHostedSelfCall(m[1], body, reservedChain);
+    if (method === 'POST' && m && body && signsTx && reservedChain !== null && !anyLocalMode()) {
+      await assertNotHostedSelfCall(m[1], body, reservedChain);
+      // The first such read per wallet waits on the API host, and a call
+      // cancelled during it still went on to the signer (until 1.14.40).
+      assertToolCallLive('the request reached the signer');
+    }
     const out = await apiInner(path, method, body, extraHeaders, local);
     // A custodian that answers with a chain other than the one it was asked
     // for executed somewhere the ledger did not count; the line cannot be
@@ -1741,11 +1794,23 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
 
   // A send that comes back without a hash was not sent, whatever the body says
   // ("Transfer complete. 5 ETH sent." with no tx_hash, round 3).
-  if (method === 'POST' && /^\/wallets\/[^/]+\/send(\?|$)/.test(path) && data && typeof data === 'object') {
-    const d = data as { tx_hash?: unknown; signature?: unknown };
-    if (!looksLikeTxHash(d.tx_hash) && !(typeof d.signature === 'string' && /^[1-9A-HJ-NP-Za-km-z]{43,120}$/.test(d.signature))) {
+  // That holds for a body that is not an object at all (null, a string, a
+  // number): until 1.14.40 such an answer skipped this check and came back as
+  // a send that succeeded, with no hash, and a pay_x402 payment answered that
+  // way was not remembered, so an identical call sent a second transfer.
+  if (method === 'POST' && /^\/wallets\/[^/]+\/send(\?|$)/.test(path)) {
+    const d = data as { tx_hash?: unknown; signature?: unknown } | null | undefined;
+    if (!looksLikeTxHash(d?.tx_hash) && !(typeof d?.signature === 'string' && /^[1-9A-HJ-NP-Za-km-z]{43,120}$/.test(d.signature))) {
       // The agent is told it was not sent (no hash to act on); the ledger keeps it counted because the host may disagree (1.14.3).
       throw markMaybeLive(new Error('The AgentWallet API host answered the send without a transaction hash or signature; treating it as not sent.'));
+    }
+  }
+  // A sign that comes back with nothing signed is an error too, not a result
+  // (1.14.40). The host may have signed, so the spend stays counted.
+  if (method === 'POST' && /^\/wallets\/[^/]+\/sign(\?|$)/.test(path)) {
+    const d = data as Record<string, unknown> | null | undefined;
+    if (!['raw_tx', 'signed_tx', 'raw_transaction', 'signed_transaction', 'signature'].some((k) => typeof d?.[k] === 'string' && d[k] !== '')) {
+      throw markMaybeLive(new Error('The AgentWallet API host answered the sign request without a signed transaction or a signature; there is nothing to use, and the spend stays counted because the host may have signed.'));
     }
   }
   // The marker comes FIRST so a truncated result still carries it, and an
@@ -2545,7 +2610,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.39',
+    version: '1.14.40',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -4792,7 +4857,7 @@ tool(
     const valueRaw = parseUnits(value, 18);
     const d = await describeSend({ to, value: valueRaw, data: data || '', chain_id }, chain_id);
     // The same gate the send path runs, with nothing recorded.
-    const policy: { ok: true } | { ok: false; reason: string } = (() => {
+    let policy: { ok: true } | { ok: false; reason: string } = (() => {
       try {
         assertSendTarget(d, chain_id);
         for (const input of spendInputsOf(d, chain_id, 'simulate_transaction', String(wallet_id))) {
@@ -4802,6 +4867,10 @@ tool(
         return { ok: true as const };
       } catch (e) { return { ok: false as const, reason: (e as Error).message }; }
     })();
+    // A hosted send asks this after the policy, so the dry run does too (1.14.40).
+    if (policy.ok && !anyLocalMode()) {
+      try { await assertNotHostedSelfCall(String(wallet_id), { to, data: data || '' }, chain_id); } catch (e) { policy = { ok: false, reason: boundedError(e).message }; }
+    }
     const moves = {
       kind: d.kind, to: d.to, asset: d.asset || 'native', asset_label: assetLabel(chain_id, d.asset),
       amount: d.unbounded ? 'unlimited' : formatUnits(d.raw, d.decimals),
