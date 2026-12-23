@@ -6,12 +6,12 @@
     "url": "https://github.com/hifriendbot/agentwallet-mcp",
     "source": "github"
   },
-  "version": "1.14.40",
+  "version": "1.14.41",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "agentwallet-mcp",
-      "version": "1.14.40",
+      "version": "1.14.41",
       "transport": {
         "type": "stdio"
       },
@@ -186,7 +186,7 @@
         },
         {
           "name": "AGENTWALLET_APPROVALS",
-          "description": "Hosted mode: 0 disables emailing the wallet owner for an over-cap payment",
+          "description": "Hosted mode: 0 turns emailed approvals of over-cap payments off, whatever the agent asks for",
           "isRequired": false,
           "format": "string",
           "isSecret": false

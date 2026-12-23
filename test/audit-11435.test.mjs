@@ -646,7 +646,7 @@ console.log('\nL. The L1 data fee counts toward the fee cap on an OP Stack chain
   const old = await run('old', [transfer()]);
   await check('a chain whose oracle has no upper-bound reading is asked for its estimate of the bytes', () => {
     assert.equal(json(old.out[0])?.l1_data_fee, '0.000007', old.out[0].slice(0, 400));
-    assert.deepEqual(oracleCalls.filter((c) => c.mode === 'old').map((c) => c.selector), [UPPER_BOUND, L1_FEE]);
+    assert.deepEqual(oracleCalls.filter((c) => c.mode === 'old').map((c) => c.selector), [UPPER_BOUND, L1_FEE, '0x275aedd2']); // the last is getOperatorFee (1.14.41)
   });
 
   const bare = await run('bare', [transfer()]);

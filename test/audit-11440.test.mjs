@@ -329,7 +329,7 @@ console.log('\nP. An unlimited Permit2 permit at a contract that forwards it\n')
   out = await session(policyEnv('p', { budget: { daily: '1' }, contracts: { allow: [FORWARDER] } }).env, [send(FORWARDER, bad[1]), send(FORWARDER, bad[3]), send(FORWARDER, bad[0])]);
   await check('under a policy that lists the contract, the unlimited permits are refused', () => { for (const o of out) assert.match(o, /policy: an unlimited approval/, o.slice(0, 300)); assert.equal(signer.length, mark); });
   out = await session(policyEnv('p2', { budget: { daily: '1' }, contracts: { allow: [FORWARDER] } }).env, [send(FORWARDER, good[1])]);
-  await check('control: a bounded batch at a listed contract still passes', () => assert.match(out[0], /tx_hash/, out[0].slice(0, 300)));
+  await check('a bounded batch at a listed contract is refused under a policy (since 1.14.41)', () => assert.match(out[0], /Permit2 batch permit/, out[0].slice(0, 300)));
 
   const L = (data) => ({ name: 'send_transaction', arguments: { wallet_id: 0, to: FORWARDER, chain_id: 8453, value: '0', data } });
   mark = rawSent.length;

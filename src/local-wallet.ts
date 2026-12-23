@@ -324,7 +324,7 @@ export interface LocalSendResult {
   chain_id: number;
   mode: 'local';
   signed_locally: true;
-  gas?: string; max_fee_per_gas?: string; worst_case_fee?: string; l1_data_fee?: string;
+  gas?: string; max_fee_per_gas?: string; worst_case_fee?: string; l1_data_fee?: string; operator_fee?: string;
 }
 
 /**
@@ -982,11 +982,38 @@ const OP_ORACLE_ABI = parseAbi([
   'function getL1FeeUpperBound(uint256 unsignedTxSize) view returns (uint256)',
   'function getL1Fee(bytes data) view returns (uint256)',
   'function tokenRatio() view returns (uint256)',
+  'function getOperatorFee(uint256 gasUsed) view returns (uint256)',
 ]);
 
+/** What an OP Stack chain takes from the sender beside gas, in the chain's own coin. */
+type RollupFees = { l1: bigint; operator: bigint };
+
 /**
- * The L1 data fee of a transaction on an OP Stack chain, read from the
- * chain's fee oracle before anything is signed; null on a chain that has none.
+ * The operator fee of a transaction with this gas limit, from the same
+ * oracle: a third fee an OP Stack chain may charge, on the gas used, outside
+ * the gas price and the L1 data fee. Most chains set it to zero; Mantle does
+ * not. The oracle answers in the coin the chain takes, so no rate is applied.
+ * An oracle from before this fee existed reverts, and there is none to count;
+ * any other failure is a fee that could not be read, and throws (1.14.41).
+ */
+async function operatorFee(pub: PublicClient, gas: bigint): Promise<bigint> {
+  const data = encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getOperatorFee', args: [gas] });
+  let out: unknown;
+  try {
+    out = await pub.request({ method: 'eth_call', params: [{ to: OP_GAS_PRICE_ORACLE, data }, 'latest'] } as never);
+  } catch (e) {
+    if (classifyDecimalsError(e) === 'not-a-token') return 0n; // the node says the call reverted
+    throw e;
+  }
+  if (out === '0x') return 0n;
+  if (typeof out !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(out)) throw new Error('the fee oracle did not answer with a number for the operator fee');
+  return BigInt(out);
+}
+
+/**
+ * The L1 data fee of a transaction on an OP Stack chain, and the operator fee
+ * beside it (operatorFee above), read from the chain's fee oracle before
+ * anything is signed; null on a chain that has none.
  * A chain that is not built in is asked too (1.14.40). The
  * figure asked for is the oracle's upper bound for a transaction of this
  * size, which assumes the bytes do not compress at all; a chain whose oracle
@@ -995,11 +1022,11 @@ const OP_ORACLE_ABI = parseAbi([
  * block that includes the transaction, so the figure is a reading, not a
  * promise. A failed reading throws, and the caller refuses the send.
  */
-async function l1DataFee(
+async function rollupFees(
   chainId: number,
   pub: PublicClient,
   tx: { to: Address; value: bigint; data?: Hex; gas: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint; gasPrice?: bigint },
-): Promise<bigint | null> {
+): Promise<RollupFees | null> {
   if (NO_L1_FEE_CHAINS.has(chainId)) return null;
   // The nonce is not known yet; the largest one that still fits four bytes stands in, so the size is never understated by it.
   const shared = { chainId, to: tx.to, value: tx.value, gas: tx.gas, nonce: 0xffffffff, ...(tx.data ? { data: tx.data } : {}) };
@@ -1033,13 +1060,13 @@ async function l1DataFee(
       return null;
     }
   }
-  if (fee === null) return OP_STACK_CHAINS.has(chainId) ? 0n : null;
+  if (fee === null) return OP_STACK_CHAINS.has(chainId) ? { l1: 0n, operator: 0n } : null;
   if (L1_FEE_RATIO_CHAINS.has(chainId)) {
     const ratio = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'tokenRatio' }));
     if (ratio === null || ratio === 0n) throw new Error('the fee oracle gave no rate for the coin the fee is taken in');
     fee *= ratio;
   }
-  return fee;
+  return { l1: fee, operator: await operatorFee(pub, tx.gas) };
 }
 
 /**
@@ -1156,20 +1183,20 @@ async function localSendGuarded(
   if (maxFeePerGas !== undefined && maxPriorityFeePerGas !== undefined && maxPriorityFeePerGas > maxFeePerGas) maxPriorityFeePerGas = maxFeePerGas;
   const perGas = maxFeePerGas ?? gasPrice ?? 0n;
   // On an OP Stack chain the L1 data fee is part of what the send burns (1.14.35).
-  let l1Fee: bigint | null;
+  let rollup: RollupFees | null;
   try {
-    l1Fee = await l1DataFee(chainId, pub, { to, value: valueWei, data, gas, maxFeePerGas, maxPriorityFeePerGas, gasPrice });
+    rollup = await rollupFees(chainId, pub, { to, value: valueWei, data, gas, maxFeePerGas, maxPriorityFeePerGas, gasPrice });
   } catch (e) {
     throw new Error(
       `Blocked by local guard: chain ${chainId} charges an L1 data fee on top of gas, and its fee oracle could not be read (${String((e as Error).message).split('\n')[0].slice(0, 200)}), ` +
       `so the whole fee cannot be held to AGENTWALLET_MAX_FEE_NATIVE. Nothing was signed.`
     );
   }
-  const worst = gas * perGas + (l1Fee ?? 0n);
+  const worst = gas * perGas + (rollup ? rollup.l1 + rollup.operator : 0n);
   const feeCap = feeCapWei();
   if (worst > feeCap) {
     throw new Error(
-      `Blocked by local guard: the transaction could burn up to ${formatUnits(worst, 18)} native in fees (gas ${gas} x ${formatUnits(perGas, 9)} gwei${l1Fee ? `, plus an L1 data fee of ${formatUnits(l1Fee, 18)}` : ''}), ` +
+      `Blocked by local guard: the transaction could burn up to ${formatUnits(worst, 18)} native in fees (gas ${gas} x ${formatUnits(perGas, 9)} gwei${rollup?.l1 ? `, plus an L1 data fee of ${formatUnits(rollup.l1, 18)}` : ''}${rollup?.operator ? `, plus an operator fee of ${formatUnits(rollup.operator, 18)}` : ''}), ` +
       `above AGENTWALLET_MAX_FEE_NATIVE (${formatUnits(feeCap, 18)}). A node answering an absurd fee or gas estimate is the usual cause; ` +
       `pass gas_limit / max_fee / priority_fee explicitly, or the operator can raise the cap.`
     );
@@ -1238,7 +1265,8 @@ async function localSendGuarded(
     gas: gas.toString(),
     max_fee_per_gas: (maxFeePerGas ?? gasPrice ?? 0n).toString(),
     worst_case_fee: formatUnits(worst, 18),
-    ...(l1Fee !== null ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
+    ...(rollup ? { l1_data_fee: formatUnits(rollup.l1, 18) } : {}),
+    ...(rollup?.operator ? { operator_fee: formatUnits(rollup.operator, 18) } : {}),
   };
 }
 
@@ -1278,11 +1306,11 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
     } catch (e) { return refuse('fee_estimate (the node did not quote a fee, so a send would stop here too)', e); }
   }
   // The L1 data fee of an OP Stack chain is part of the worst case, as on the send path (1.14.35).
-  let l1Fee: bigint | null;
-  try { l1Fee = await l1DataFee(chainId, pub, { to, value: valueWei, data: data && data !== '0x' ? data : undefined, gas, maxFeePerGas: perGas, maxPriorityFeePerGas: perGas }); } catch (e) {
+  let rollup: RollupFees | null;
+  try { rollup = await rollupFees(chainId, pub, { to, value: valueWei, data: data && data !== '0x' ? data : undefined, gas, maxFeePerGas: perGas, maxPriorityFeePerGas: perGas }); } catch (e) {
     return refuse('l1_data_fee (the chain charges an L1 data fee on top of gas and its fee oracle could not be read, so a send would stop here too)', e);
   }
-  const worst = gas * perGas + (l1Fee ?? 0n);
+  const worst = gas * perGas + (rollup ? rollup.l1 + rollup.operator : 0n);
   const feeCap = feeCapWei();
   guards.fee_cap = worst > feeCap ? `would refuse: ${formatUnits(worst, 18)} > ${formatUnits(feeCap, 18)}` : 'ok';
   let balance: bigint;
@@ -1294,7 +1322,8 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
   return {
     ok: worst <= feeCap && covers, chain_id: chainId, from: account.address, to, value: valueWei.toString(), signed: false, broadcast: false,
     gas: gas.toString(), max_fee_per_gas: perGas.toString(), worst_case_fee: formatUnits(worst, 18), fee_cap: formatUnits(feeCap, 18),
-    ...(l1Fee !== null ? { l1_data_fee: formatUnits(l1Fee, 18) } : {}),
+    ...(rollup ? { l1_data_fee: formatUnits(rollup.l1, 18) } : {}),
+    ...(rollup?.operator ? { operator_fee: formatUnits(rollup.operator, 18) } : {}),
     native_balance: formatUnits(balance, 18), balance_covers_value_and_fee: covers,
     return_data: returnData.length > 2000 ? returnData.slice(0, 2000) + '…' : returnData, guards,
   };

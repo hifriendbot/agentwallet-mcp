@@ -892,7 +892,17 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
   if (!isSolanaChain(chainId) && /^0x[0-9a-fA-F]{8}/.test(data)) {
     const layout = SPEND_LAYOUTS[data.slice(2, 10).toLowerCase()];
     const isPermit2 = to.toLowerCase() === permit2Address(chainId).toLowerCase();
-    if (layout && (!layout.permit2Only || isPermit2)) {
+    // Under a policy a single Permit2 permit is priced wherever it is sent: a
+    // contract that forwards it (the Uniswap V4 position manager is one)
+    // leaves the same standing allowance behind. Until 1.14.41 a bounded one
+    // at a listed contract was a plain contract call: no budget, no ledger
+    // line, and neither the spender nor the token held to its list.
+    const forwardedPermit = Boolean(POLICY.path) && !isPermit2 && data.slice(2, 10).toLowerCase() === PERMIT2_SINGLE_SELECTOR;
+    if (forwardedPermit) {
+      const grant = unlimitedPermit2Grant(data, to);
+      if (grant) return grant;
+    }
+    if (layout && (!layout.permit2Only || isPermit2 || forwardedPermit)) {
       // A short word is refused, never read as "not a transfer after all": the
       // local guard treats truncated calldata the same way, for the same reason.
       const wordAt = (i: number): string => {
@@ -911,7 +921,7 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       // was the called contract itself, so Pool.withdraw naming its own
       // target skipped the contracts.allow check below and passed at every
       // contract on the chain (reported privately 2026-11-30).
-      const called = layout.tokenIndex === undefined ? {} : { called: to, ...(layout.permit2Only ? {} : { calledAs: layout.what }) };
+      const called = layout.tokenIndex === undefined ? {} : { called: to, ...(layout.permit2Only && isPermit2 ? {} : { calledAs: layout.what }) };
       if (layout.operator) {
         // setApprovalForAll(operator, false), setOperator(operator, false)
         // and a DAI permit with allowed false take a grant away and reserve
@@ -1001,6 +1011,13 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     for (const call of wrapped ?? [data]) {
       const grant = unlimitedPermit2Grant(call, to); // a batch permit inside a listed contract's multicall (1.14.40)
       if (grant) return grant;
+      // A batch permit is several allowances in one call, a shape no budget
+      // counts, so under a policy it is refused here as it is at Permit2
+      // itself, bounded or not, alone or inside a multicall (1.14.41).
+      if (PERMIT2_BATCH_SELECTORS.has(call.slice(2, 10).toLowerCase())) throw new Error(
+        `policy: the call to ${to} ${wrapped ? 'wraps' : 'is'} a Permit2 batch permit (selector ${call.slice(0, 10).toLowerCase()}), which grants several allowances at once in a shape the policy cannot count; ` +
+        `refused rather than treated as a plain contract call. Use Permit2 approve or a single permit sent on its own, each of which is reserved as an approval. Nothing was signed.`
+      );
       credits.push(...accountsNamedBy(call, to));
       // The token the call moves is read only where a list will be asked about it (1.14.35).
       if (POL().assets?.allow) moves.push(...assetsMovedBy(call, to));
@@ -2610,7 +2627,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.40',
+    version: '1.14.41',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3495,7 +3512,7 @@ tool(
     ),
     request_approval: z.boolean().optional().describe(
       'Hosted wallets only. When the payment exceeds the cap, email the wallet owner an approve/deny link ' +
-        'instead of refusing, and return an approval_id to retry with. Default true unless AGENTWALLET_APPROVALS=0.',
+        'instead of refusing, and return an approval_id to retry with. Default true. When the operator has set AGENTWALLET_APPROVALS=0 nothing is emailed, whatever is passed here.',
     ),
     approval_id: z.string().optional().describe(
       'An approval id from an earlier over-cap attempt. Once the owner has approved it, pass it here to make that one payment.',
@@ -3791,7 +3808,17 @@ tool(
         ...(clamped ? { max_payment_ignored: `max_payment ${max_payment} exceeds the operator ceiling AGENTWALLET_MAX_AUTOPAY=${effectiveMax}; only the operator can raise it.` } : {}),
         network: option.network, chain_id: chainId, pay_to: option.payTo, description: serverText(option.description), server_text_is_untrusted: true,
       };
-      const wantApproval = request_approval ?? envSwitch('AGENTWALLET_APPROVALS', true);
+      // The operator's switch comes first: with it off no approval is asked
+      // for and none is used, whatever the call says. Until 1.14.41
+      // request_approval true overrode it, and the refusal told the agent so.
+      const approvalsOn = envSwitch('AGENTWALLET_APPROVALS', true);
+      if (!approvalsOn && !anyLocalMode()) {
+        return jsonResponse({
+          ...overCap, ...(approval_id ? { approval_id } : {}),
+          error: `Payment of ${amount} ${tokenLabel} exceeds the ${effectiveMax} cap (from ${capSource}), and the operator has turned emailed approvals off (AGENTWALLET_APPROVALS=0), so request_approval and approval_id change nothing here. No approval was requested. The cap and the switch are the operator's to change.`,
+        });
+      }
+      const wantApproval = request_approval ?? true;
       if (approval_id) {
         if (!willSign) {
           return jsonResponse({ ...overCap, approval_id, error: `Approval ${approval_id} cannot cover this payment: it is a broadcast transfer (native coin, Solana, or an AgentWallet receipt paywall), which the hosted signer does not bind to an approval, so the same id would lift the cap on every call. Approvals cover EIP-3009 "exact" and Permit2 "upto" authorizations only.` });
@@ -4697,6 +4724,8 @@ tool(
         // quote still named the emailed approval as the way through for such
         // a URL (until 1.14.38).
         else if (!anyLocalMode() && !approvalUrlStorable(url)) refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY), and an emailed approval cannot cover it: the path of this URL holds a character the approval record does not keep as written, so an approval could not be held to this URL.`);
+        // Nor does it when the operator has turned emailed approvals off (1.14.41).
+        else if (!anyLocalMode() && !envSwitch('AGENTWALLET_APPROVALS', true)) refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY), and the operator has turned emailed approvals off (AGENTWALLET_APPROVALS=0).`);
         else if (!anyLocalMode()) human = `above the cap of ${cap}; a hosted wallet can email its owner for approval (request_approval)`;
         else refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY) and no policy approval.max admits it.`);
       } else if (appr?.above && usdOf(chainId, tokenAddress, rawAmount, trustedDecimals) === null) {
