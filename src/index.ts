@@ -69,6 +69,7 @@ import {
   type UptoPermit2Authorization,
 } from './x402-permit2.js';
 import { assessTokenRisk } from './token-risk.js';
+import { assessSolanaTokenRisk } from './solana-token-risk.js';
 import {
   isLegacyAgentWalletAccept, requiredAmount, buildAuthorization, buildPaymentPayload, buildPaymentPayloadRaw, paymentHeaderFor,
   parsePaymentRequired, parseSettlement, pickOption, knownTokenDomain, decodeAbiString as decodeDomainString,
@@ -4285,14 +4286,30 @@ tool(
 
 tool(
   'check_token_risk',
-  'Assess an ERC-20 token before approving or swapping it: honeypot, taxes, owner powers, verified source, ' +
-    'holder concentration, DEX liquidity. Uses GoPlus Security (free, no key) with an on-chain fallback. ' +
-    'A warning for the caller to weigh, never a block.',
+  'Assess a token before approving, swapping or accepting it. ERC-20: honeypot, taxes, owner powers, verified source, ' +
+    'holder concentration, DEX liquidity, from GoPlus Security (free, no key) with an on-chain fallback. ' +
+    'SPL mint on Solana (chain 900/901/902): mint and freeze authority, Token-2022 traps (permanent delegate, transfer hook, ' +
+    'transfer fee, frozen-by-default, non-transferable, paused), frozen holder accounts, the largest wallet holder, and how much ' +
+    'can be sold into its pools (pump.fun, PumpSwap, Raydium, Meteora, Orca) and whether one wallet can withdraw it; `unchecked` lists what could not be read, ' +
+    'read from the Solana RPC this wallet uses (AGENTWALLET_SOLANA_RPC, else the public endpoint), no GoPlus. A warning for the caller to weigh, never a block.',
   {
-    token: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('ERC-20 token contract address'),
+    token: z.string().regex(/^(0x[a-fA-F0-9]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$/).describe('ERC-20 token contract address, or SPL mint address on Solana'),
     chain_id: ChainIdSchema.describe('Chain ID'),
   },
   async ({ token, chain_id }) => {
+    if (isSolanaChain(chain_id) !== !token.startsWith('0x')) {
+      throw new Error(isSolanaChain(chain_id)
+        ? `Chain ${chain_id} is Solana: pass the token's SPL mint address (base58), not a 0x address.`
+        : `Chain ${chain_id} is an EVM chain: pass the token's 0x contract address.`);
+    }
+    if (isSolanaChain(chain_id)) {
+      // Solana asks no GoPlus, only the RPC this wallet already uses; but with none configured that is Solana's public
+      // endpoint, a third party, so the operator's "no lookups" switch holds here too.
+      if (!envSwitch('AGENTWALLET_TOKEN_RISK', true)) {
+        return jsonResponse({ token, chain_id, risk: { source: 'none', notes: ['The token lookup is disabled by AGENTWALLET_TOKEN_RISK=0; the Solana RPC was not asked about this token.'] } });
+      }
+      return jsonResponse({ token, chain_id, risk: await assessSolanaTokenRisk(chain_id, token) });
+    }
     if (!envSwitch('AGENTWALLET_TOKEN_RISK', true)) {
       // The operator said no third-party lookups; approve_token honoured it, this tool did not (round 5).
       return jsonResponse({ token, chain_id, risk: { source: 'none', notes: ['The GoPlus lookup is disabled by AGENTWALLET_TOKEN_RISK=0; no third party was contacted.'] } });

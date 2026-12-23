@@ -6,6 +6,8 @@
  * decides. Requested in agentwallet-mcp issue #13.
  */
 import { safeFetch } from './ssrf-guard.js';
+import { SOLANA_CHAIN_IDS } from './x402-payment.js';
+import { assessSolanaTokenRisk } from './solana-token-risk.js';
 
 export type RiskLevel = 'low' | 'medium' | 'high' | 'unknown';
 
@@ -19,6 +21,8 @@ export interface TokenRisk {
   top_holder_percent?: number;
   buy_tax?: number;
   sell_tax?: number;
+  /** Solana: parts that could not be checked here ('holders', 'liquidity', 'lp_withdrawal'); the score covers only what was read. */
+  unchecked?: string[];
 }
 
 const GOPLUS_CHAINS = new Set([1, 56, 137, 8453, 42161, 10, 43114, 324, 59144, 534352, 25, 250, 100, 1101, 5000, 81457, 204]);
@@ -106,6 +110,10 @@ export async function assessTokenRisk(
   token: string,
   ethCall?: (to: string, data: string) => Promise<string>,
 ): Promise<TokenRisk> {
+  // A Solana mint is read from the operator's own RPC: its powers are fields of
+  // the mint account, so no third party is needed (solana-token-risk.ts). Before
+  // this, a mint fell through to the ERC-20 probe and always came back "none".
+  if (SOLANA_CHAIN_IDS.has(chainId)) return assessSolanaTokenRisk(chainId, token);
   const addr = token.toLowerCase();
   if (GOPLUS_CHAINS.has(chainId)) {
     try {

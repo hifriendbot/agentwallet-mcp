@@ -183,6 +183,16 @@ async function assertCluster(conn: Connection, chainId: number): Promise<void> {
   }
 }
 
+/**
+ * A connection to the operator's RPC for chainId, checked against the
+ * cluster's genesis hash. For read-only callers (token risk): nothing signs.
+ */
+export async function verifiedSolanaConnection(chainId = 900): Promise<Connection> {
+  const conn = connection(chainId);
+  await assertCluster(conn, chainId);
+  return conn;
+}
+
 /* ── Guards ──────────────────────────────────────────────────────── */
 
 function assertWithinSolCap(lamports: bigint) {
