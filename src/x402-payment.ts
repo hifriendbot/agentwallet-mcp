@@ -463,7 +463,7 @@ export interface ApprovalWant {
  */
 export function approvalResourceUrl(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + canonicalEscapes(u.pathname).replace(/@/g, '%40'); // otherwise the spelling authorizationResource keys on (1.14.25)
+  return canonicalOrigin(u) + canonicalEscapes(u.pathname).replace(/@/g, '%40'); // otherwise the spelling authorizationResource keys on (1.14.25), which also escapes "|", "[" and "]"; the approval's record keeps those
 }
 
 /**
@@ -483,7 +483,9 @@ export function approvalResourceUrl(url: string): string {
  */
 export function authorizationResource(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + canonicalEscapes(u.pathname) + canonicalEscapes(u.search.replace(/%(?![0-9a-fA-F]{2})/g, '%25')); // a "%" that starts no escape is a "%", and must not become one when the character after it is decoded
+  // The parser leaves a few characters as written that a URL may only hold escaped; both spellings reach the server as one (1.14.43).
+  const escaped = (s: string): string => canonicalEscapes(s.replace(/[|[\]{}^`\\"<>]/g, (c) => encodeURIComponent(c)));
+  return canonicalOrigin(u) + escaped(u.pathname) + escaped(u.search);
 }
 
 /**
@@ -499,9 +501,14 @@ export function authorizationResource(url: string): string {
  * until 1.14.42 the escapes in it were left alone too, so "?id=%31" was a
  * second resource beside "?id=1". This is the key only: the request goes out
  * as the caller wrote it.
+ *
+ * A "%" that starts no escape is the character "%", so it is written "%25"
+ * first: "/pay%zz" and "/pay%25zz" are one resource to a server that decodes
+ * once, and the "%" must not start an escape when the character after it is
+ * decoded. In a query since 1.14.42, in a path since 1.14.43.
  */
 function canonicalEscapes(text: string): string {
-  return text.replace(/%[0-9a-fA-F]{2}/g, (esc) => {
+  return text.replace(/%(?![0-9a-fA-F]{2})/g, '%25').replace(/%[0-9a-fA-F]{2}/g, (esc) => {
     const ch = String.fromCharCode(parseInt(esc.slice(1), 16));
     return /^[A-Za-z0-9._~-]$/.test(ch) ? ch : esc.toUpperCase();
   });

@@ -64,7 +64,7 @@ import {
 import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain } from './local-wallet.js';
 import { WRAPPED_NATIVE, wrappedNativeAddress } from './wrapped-native.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
-import { aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, ERC3009_RECEIVE_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
+import { aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
 import {
   buildUptoAuthorization, uptoPayload, permit2AllowanceCalldata, permit2ApproveCalldata, decodeUint, permit2Address,
   facilitatorAddressOf, X402_UPTO_PERMIT2_PROXY,
@@ -311,6 +311,7 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
   d8fbe994: { kind: 'token', what: 'transferFromAndCall', toIndex: 1, amountIndex: 2 },          // transferFromAndCall(address,address,uint256) (ERC-1363)
   c1d34b89: { kind: 'token', what: 'transferFromAndCall', toIndex: 1, amountIndex: 2 },          // transferFromAndCall(address,address,uint256,bytes) (ERC-1363)
   be45fd62: { kind: 'token', what: 'ERC-223 transfer', toIndex: 0, amountIndex: 1 },             // transfer(address,uint256,bytes)
+  e1d6aceb: { kind: 'token', what: 'transferWithComment', toIndex: 0, amountIndex: 1 },          // transferWithComment(address,uint256,string), the Celo tokens (1.14.43)
   // EIP-6909: setOperator is the setApprovalForAll of a multi-token contract
   // (unbounded by construction); the per-id approve and the movers carry an
   // id word before the amount, and the contract has no decimals or price, so
@@ -751,6 +752,8 @@ function multicallCalls(data: string, to: string, chainId: number): Array<{ to: 
     const wrapped = !aggregate || target.toLowerCase() === wrappedNativeAddress(chainId);
     const s = c.slice(2, 10).toLowerCase();
     if (aggregate && ERC3009_RECEIVE_SELECTORS.has(s)) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there pays the aggregator out of the signer's balance; refused rather than passed uncounted inside a batch. Nothing was signed.`);
+    // Wrapped in a multicall it is sent by the contract called, which is then the payee, unless that contract is the token itself (1.14.43).
+    if (!aggregate && ERC3009_RECEIVE_SELECTORS.has(s) && lookupTrustedDecimals(chainId, to) === null) throw new Error(`policy: the multicall sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there can pay the contract called out of the signer's balance; refused rather than passed uncounted inside a batch. Send that call as its own transaction, or the operator can pin the token in AGENTWALLET_TOKEN_DECIMALS. Nothing was signed.`);
     const priced = SPEND_LAYOUTS[s]?.what ?? (EMBEDDED_PERMITS[s]?.assetIndex !== undefined ? EMBEDDED_PERMITS[s].what
       : wrapsCalls(s) ? 'another multicall' : wrapped && WRAPPED_NATIVE_SELECTORS.has(s) && c.length >= 10 ? 'a wrapped-native deposit or withdrawal' : null);
     if (c.length >= 10 && priced) throw new Error(
@@ -930,6 +933,45 @@ function batchTotal(wordAt: (i: number) => string, offsetWord: number): bigint {
   return total;
 }
 
+/* Calls that carry the owner's signature and act on the token they are sent
+   to, which their calldata does not name: the ERC-3009 transfers, both
+   EIP-2612 permits and the signed approval of one NFT. The signature is good whoever sends it, so another
+   contract can pass one on to the token it was made for. */
+const SIGNED_FOR_TARGET: Record<string, string> = {
+  e3ee160e: 'ERC-3009 transferWithAuthorization', cf092995: 'ERC-3009 transferWithAuthorization',
+  ef55bec6: 'ERC-3009 receiveWithAuthorization', '88b7ab63': 'ERC-3009 receiveWithAuthorization',
+  d505accf: 'EIP-2612 permit', '9fd5a6cf': 'EIP-2612 permit',
+  '7ac2ff7b': 'the signed approval of one NFT',
+};
+
+/**
+ * Holds one of those calls to the token it is recorded under (1.14.43). The
+ * policy reads the contract called as the token, and at a contract that only
+ * passes the call on that is the wrong one: a token in contracts.deny was
+ * never asked about, and the ledger named the forwarder. A token of the
+ * registry, or one whose decimals the operator pinned, passes. Any other
+ * contract has to answer decimals() as a token does (an NFT contract has
+ * none, so it is not asked). A contract that forwards can answer decimals()
+ * as well, so the operator has to have named it, in contracts.allow or
+ * assets.allow: for an ERC-3009 transfer always, as before 1.14.42 priced
+ * the shape, and for a permit when the policy denies a contract on the chain,
+ * since that is what the permit could be passed on to.
+ */
+async function assertSignedCallMeetsItsToken(selector: string, to: string, chainId: number): Promise<void> {
+  const what = Object.hasOwn(SIGNED_FOR_TARGET, selector) ? SIGNED_FOR_TARGET[selector] : undefined;
+  if (!what || !POLICY.path || lookupTrustedDecimals(chainId, to) !== null) return;
+  if (selector !== '7ac2ff7b') {
+    try { await resolveTrustedDecimals(chainId, to); } catch {
+      throw new Error(`policy: ${what} (selector 0x${selector}) is sent to ${to} on chain ${chainId}, which does not answer as a token contract: it is none, or the node or the API host gave no answer, or it reports more than 18 decimals. The call carries a signature that another contract can pass on to the token it was made for, and nothing in it names that token, so the policy cannot tell what it moves; refused. Send it to the token's own contract and retry if the node was unavailable; the operator can pin a real token in AGENTWALLET_TOKEN_DECIMALS. Nothing was signed.`);
+    }
+  }
+  const p = POL();
+  const mustBeNamed = ERC3009_SELECTORS.has(selector) || (p.contracts?.deny ?? []).some((e) => { const i = e.indexOf(':'); return i < 0 ? /^0x/i.test(e) : Number(e.slice(0, i)) === chainId; }); // a bare Solana mint denies nothing here
+  if (mustBeNamed && !(p.assets?.allow && assetAllowed(p, chainId, to).ok) && !namedTokenCallAllowed(p, chainId, to, what).ok) {
+    throw new Error(`policy: ${what} (selector 0x${selector}) is sent to ${to} on chain ${chainId}, a contract this server does not know as a token and the operator has not listed in contracts.allow. It could pass the signature on to another token, so the call is refused rather than recorded under ${to}. The operator can add "${chainId}:${to}" to contracts.allow, or set unknown_calls to "allow". Nothing was signed.`);
+  }
+}
+
 async function describeSend(body: Record<string, unknown>, chainId: number): Promise<DescribedSend> {
   // Calldata means nothing on a Solana chain, whichever way the chain was
   // chosen. The tools refused it only when the call named the chain; with a
@@ -977,6 +1019,7 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
   const to = String(body.to || '');
   const value = String(body.value ?? '0');
   if (!isSolanaChain(chainId) && /^0x[0-9a-fA-F]{8}/.test(data)) {
+    await assertSignedCallMeetsItsToken(data.slice(2, 10).toLowerCase(), to, chainId);
     const layout = SPEND_LAYOUTS[data.slice(2, 10).toLowerCase()];
     const isPermit2 = to.toLowerCase() === permit2Address(chainId).toLowerCase();
     // Under a policy a single Permit2 permit is priced wherever it is sent: a
@@ -1629,6 +1672,34 @@ const SPEND_ROUTE = /^\/wallets\/[^/]+\/(send|sign)(\?|$)/;
  * and every such answer on these routes gave the budget back.
  */
 const X402_SIGN_ROUTE = /^\/wallets\/[^/]+\/x402\/(authorize|permit2)(\?|$)/;
+/** The fields a signed transaction comes back in. */
+const SIGNED_TX_FIELDS = ['raw_tx', 'signed_tx', 'raw_transaction', 'signed_transaction', 'signature'];
+// A quote may be escaped: a proxy can hand on the host's answer as a string inside its own.
+const SIGNED_TX_IN_TEXT = new RegExp(`"(?:${SIGNED_TX_FIELDS.join('|')}|rawTransaction|signedTransaction)\\\\{0,3}"\\s{0,9}:\\s{0,9}\\\\{0,3}"[A-Za-z0-9+/=_\\\\-]{80}`);
+const TX_HASH_IN_TEXT = /"(?:tx_hash|txHash)\\{0,3}"\s{0,9}:\s{0,9}\\{0,3}"(0x[0-9a-fA-F]{64}(?![0-9a-fA-F])|[1-9A-HJ-NP-Za-km-z]{86,88}(?![1-9A-HJ-NP-Za-km-z]))/;
+const X402_SIGNATURE_IN_TEXT = /(?:0x|")[0-9a-fA-F]{128}(?:[0-9a-fA-F]{2})?(?![0-9a-fA-F])/;
+const X402_HALF_IN_TEXT = (k: string): RegExp => new RegExp(`"${k}\\\\{0,3}"\\s{0,9}:\\s{0,9}\\\\{0,3}"(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])`);
+/**
+ * Does an answer that reports an error carry what the host signed all the
+ * same (1.14.43)? Read from the text, so a field is found at any depth, also
+ * in an answer handed on inside a string. An x402 signature is 64 or 65 bytes
+ * of hex, or its halves r and s; a signed transaction is read by the name of
+ * its field, since a refusal may repeat the calldata it refuses.
+ */
+function carriesSigned(route: 'spend' | 'x402', text: string): boolean {
+  if (route === 'spend') return SIGNED_TX_IN_TEXT.test(text);
+  return X402_SIGNATURE_IN_TEXT.test(text) || (X402_HALF_IN_TEXT('r').test(text) && X402_HALF_IN_TEXT('s').test(text));
+}
+/** The transaction an error answer reports as its own: named at the top or directly under "data". One named deeper may be another transaction (a pending one, a payment). */
+function reportedTx(data: unknown): string | null {
+  const top = data as Record<string, unknown> | null | undefined;
+  for (const o of [top, top?.data as Record<string, unknown> | null | undefined]) {
+    for (const k of ['tx_hash', 'txHash']) { const v = o && typeof o === 'object' ? o[k] : undefined; if (looksLikeTxHash(v)) return v; }
+  }
+  return null;
+}
+/** The host's error text without what it signed. */
+const withoutSigned = (text: string): string => text.replace(/[A-Za-z0-9+/=_\\-]{120,}/g, '[signed data removed]').replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])/g, '[removed]');
 function signerRoute(method: string, path: string): 'spend' | 'x402' | null {
   if (method !== 'POST') return null;
   return SPEND_ROUTE.test(path) ? 'spend' : X402_SIGN_ROUTE.test(path) ? 'x402' : null;
@@ -1884,21 +1955,38 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     return markMaybeLive(new Error(`${err.message} The AgentWallet API host had already answered ${path} with HTTP ${res.status}, so the request reached it and a transaction may be live; the spend stays counted. Check the wallet's history before retrying.`));
   };
   let text: string;
-  try { text = await readBounded(res, API_MAX_RESPONSE_CHARS, 'The AgentWallet API host'); } catch (e) { throw bodyFailed(e); }
+  try { text = await readBounded(res, API_MAX_RESPONSE_CHARS, 'The AgentWallet API host'); } catch (e) {
+    // An answer that could not be read to the end proves no refusal, whatever its status says (1.14.43).
+    if (route !== null && !tookSpend) throw markMaybeLive(new Error(`${(e as Error).message} The AgentWallet API host answered ${path} with HTTP ${res.status}, but its answer could not be read, so whether it signed is unknown and the spend stays counted.`));
+    throw bodyFailed(e);
+  }
+  // An error whose body carries the signature, or the signed transaction, is
+  // no refusal: the host signed, and what it signed can be used by whoever
+  // holds it (1.14.43). So can a transaction whose hash the answer names.
+  // What was signed is taken out of the host's own words.
+  const signedAnyway = route !== null && !res.ok && carriesSigned(route, text)
+    ? (error: string): Error => markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status}, but its answer carries ${route === 'x402' ? 'a signature' : 'a signed transaction'}, so it signed all the same and what it signed can still be used; the spend stays counted. ${route === 'x402' ? 'A repeat signs a second authorization.' : "Check the wallet's history before retrying."}`))
+    : null;
+  let namedTx: string | null = null;
+  const liveTx = (error: string, hash: string): Error => markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} but reported a transaction (${hash}), so the spend is live and stays counted; check the wallet's history before retrying.`), hash);
   let data: unknown;
   try { data = JSON.parse(text); } catch {
+    if (route === 'spend' && !res.ok) namedTx = TX_HASH_IN_TEXT.exec(text)?.[1] ?? null;
+    if (namedTx) throw liveTx('The AgentWallet API host returned a non-JSON response.', namedTx);
+    if (signedAnyway) throw signedAnyway('The AgentWallet API host returned a non-JSON response.');
     // A 2xx the host did not phrase as JSON may still have been a completed send; counted, not voided (1.14.3).
     const err = new Error(`The AgentWallet API host returned a non-JSON response (HTTP ${res.status}).`);
     throw res.ok && method === 'POST' ? markMaybeLive(err) : bodyFailed(err);
   }
-  try { data = boundHostData(data, 0); } catch (e) { throw bodyFailed(e); } // strings, arrays and depth bounded; the host writes none of the agent's instructions
+  if (route === 'spend' && !res.ok) namedTx = reportedTx(data);
+  try { data = boundHostData(data, 0); } catch (e) { throw namedTx ? liveTx((e as Error).message, namedTx) : signedAnyway ? signedAnyway((e as Error).message) : bodyFailed(e); } // strings, arrays and depth bounded; the host writes none of the agent's instructions
 
   // A 402 from the API host is paid automatically only for a HOSTED wallet the
   // operator named with AGENTWALLET_WALLET_ID. In local mode the host is not a
   // custodian and must never be able to make the local key sign: a 402 is
   // returned as an error and the agent can call pay_x402 explicitly, which
   // reports what it does (2026-10-04 audit).
-  if (res.status === 402 && !extraHeaders?.['X-PAYMENT'] && !extraHeaders?.['X-AGW-SKIP-X402']) {
+  if (res.status === 402 && !signedAnyway && !namedTx && !extraHeaders?.['X-PAYMENT'] && !extraHeaders?.['X-AGW-SKIP-X402']) {
     if (anyLocalMode()) {
       throw new Error(`The AgentWallet API host asked for payment on ${path}; nothing is paid automatically in local mode. If you trust it, call pay_x402 with that URL so the payment is explicit and reported.`);
     }
@@ -1918,7 +2006,8 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     // the status was classified, so a 5xx answered with the body "null" on a
     // send or a sign voided the reservation where every other 5xx keeps it
     // counted (until 1.14.38).
-    const error = serverText((data as { error?: unknown } | null | undefined)?.error) || `HTTP ${res.status}`;
+    const said = serverText((data as { error?: unknown } | null | undefined)?.error) || `HTTP ${res.status}`;
+    const error = signedAnyway ? withoutSigned(said) : said;
     // The host was reached and answered. A 4xx is its refusal and the
     // reservation is voided; a 5xx on a send or sign came after it took the
     // request, and the custodian may have broadcast before whatever failed
@@ -1929,10 +2018,11 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     if (route === 'x402' && res.status >= 500) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} after taking the request, so ${x402Unknown}.`));
     if (route === 'spend') {
       const d = data as { tx_hash?: unknown; signature?: unknown };
-      const hash = looksLikeTxHash(d?.tx_hash) ? d.tx_hash : typeof d?.signature === 'string' && /^[1-9A-HJ-NP-Za-km-z]{43,120}$/.test(d.signature) ? d.signature : null;
-      if (hash) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} but reported a transaction (${hash}), so the spend is live and stays counted; check the wallet's history before retrying.`), String(hash));
+      const hash = looksLikeTxHash(d?.tx_hash) ? d.tx_hash : typeof d?.signature === 'string' && /^[1-9A-HJ-NP-Za-km-z]{43,120}$/.test(d.signature) ? d.signature : namedTx;
+      if (hash) throw liveTx(error, String(hash));
       if (res.status >= 500) throw markMaybeLive(new Error(`${error} The AgentWallet API host answered ${path} with HTTP ${res.status} after taking the request; whether the custodian broadcast is unknown, so the spend stays counted. Check the wallet's history before retrying.`));
     }
+    if (signedAnyway) throw signedAnyway(error);
     throw new Error(error);
   }
 
@@ -1953,7 +2043,7 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   // (1.14.40). The host may have signed, so the spend stays counted.
   if (method === 'POST' && /^\/wallets\/[^/]+\/sign(\?|$)/.test(path)) {
     const d = data as Record<string, unknown> | null | undefined;
-    if (!['raw_tx', 'signed_tx', 'raw_transaction', 'signed_transaction', 'signature'].some((k) => typeof d?.[k] === 'string' && d[k] !== '')) {
+    if (!SIGNED_TX_FIELDS.some((k) => typeof d?.[k] === 'string' && d[k] !== '')) {
       throw markMaybeLive(new Error('The AgentWallet API host answered the sign request without a signed transaction or a signature; there is nothing to use, and the spend stays counted because the host may have signed.'));
     }
   }
@@ -2760,7 +2850,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.42',
+    version: '1.14.43',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()

@@ -258,7 +258,7 @@ export function selfCallRefusal(to: string, data?: string): string | null {
  * Custodial mode enforces limits server-side; local mode has no server, so the
  * guard has to live here or it does not exist at all.
  */
-function assertWithinNativeCap(valueWei: bigint) {
+function assertWithinNativeCap(valueWei: bigint, what = 'transaction value') {
   const cap = (process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -268,7 +268,7 @@ function assertWithinNativeCap(valueWei: bigint) {
   const capWei = BigInt(whole + frac.padEnd(18, '0').slice(0, 18));
   if (valueWei > capWei) {
     throw new Error(
-      `Blocked by local guard: transaction value exceeds AGENTWALLET_MAX_TX_NATIVE (${cap}), a cap only the operator can change. ` +
+      `Blocked by local guard: ${what} exceeds AGENTWALLET_MAX_TX_NATIVE (${cap}), a cap only the operator can change. ` +
       `Do not edit the environment or config to raise it.`
     );
   }
@@ -278,31 +278,129 @@ function assertWithinNativeCap(valueWei: bigint) {
  * The native cap for a chain whose coin also moves through a token contract
  * (1.14.42; see NATIVE_COIN_TOKENS). A transfer or an approval there spends
  * the coin with a transaction value of 0, which is all assertWithinNativeCap
- * sees. A short amount word is refused, as the token cap refuses one. An
- * increase of an allowance is judged by the amount it adds. A multicall is
- * read call by call. receiveWithAuthorization counts only inside an
- * aggregator (`relayed`): sent by the wallet itself it pays the wallet.
+ * sees. The cap is per transaction, so everything one transaction takes of
+ * the coin is added up: its own value, and each transfer, withdrawal,
+ * approval and increase of an allowance, whether it is sent alone, wrapped
+ * in a multicall or signed and sent through an aggregator (added up since
+ * 1.14.43; until then each was compared with the cap by itself).
  */
-function assertCoinTokenWithinNativeCap(chainId: number, to: string, data: Hex, relayed = false, depth = 0): void {
+async function assertCoinTokenWithinNativeCap(chainId: number, to: string, data: Hex, valueWei: bigint): Promise<void> {
   if (!NATIVE_COIN_TOKENS[chainId] || !(process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim()) return;
-  for (const c of signedCallsIn(to, data)) assertCoinTokenWithinNativeCap(chainId, c.to, c.data as Hex, true);
+  const taken = await coinTakenBy({ chainId, wallet: getLocalAddress().toLowerCase(), probes: new Map() }, to, data);
+  if (taken > 0n) assertWithinNativeCap(valueWei + taken, `what the transaction takes of the chain's coin (${valueWei} wei as its value and ${taken} wei through the coin's token contract)`);
+}
+
+/**
+ * The Batch precompile of the Moonbeam family runs its list as the wallet
+ * itself, transfers of the coin and calls to any contract alike, and is sent
+ * with a value of 0. Neither cap can hold what it does, so while one is set
+ * its calls are sent one by one (1.14.43).
+ */
+const BATCH_PRECOMPILE = '0x0000000000000000000000000000000000000808';
+const BATCH_PRECOMPILE_CHAINS = new Set([1284, 1285, 1287]);
+const BATCH_PRECOMPILE_SELECTORS = new Set(['79df4b9c', 'cf0491c7', '96e292b8']); // batchSome, batchSomeUntilFailure, batchAll
+function assertNoBatchPrecompile(chainId: number, to: string, data: string): void {
+  if (!BATCH_PRECOMPILE_CHAINS.has(chainId) || to.toLowerCase() !== BATCH_PRECOMPILE || !BATCH_PRECOMPILE_SELECTORS.has(data.slice(2, 10).toLowerCase())) return;
+  const set = ['AGENTWALLET_MAX_TX_NATIVE', ...(envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false) ? [] : ['AGENTWALLET_MAX_TX_TOKEN'])].filter((k) => (process.env[k] || '').trim());
+  if (!set.length) return;
+  throw new Error(`Blocked by local guard: the Batch precompile of chain ${chainId} runs a list of calls and coin transfers as the wallet itself, which ${set.join(' and ')} cannot hold together; refused. Send each call as its own transaction.`);
+}
+
+/** One reading of a transaction: the chain, the wallet, and what each contract said about its decimals, asked once. */
+interface CoinReading { chainId: number; wallet: string; probes: Map<string, DecimalsProbe> }
+/* More calls of the coin's own contract that take it from the caller. */
+const COIN_ONLY_LAYOUTS: Record<string, CapLayout> = {
+  '42966c68': { amountIndex: 0, what: 'burn' }, // burn(uint256)
+};
+
+/**
+ * What a call takes of the chain's coin through its token contract, in wei.
+ * A short amount word is refused, as the token cap refuses one, and so is a
+ * Permit2 call that cannot be read. receiveWithAuthorization counts only
+ * inside an aggregator (`relayed`) or at a contract that is not a token:
+ * sent by the wallet to the token it pays the wallet. What another account
+ * signed, or allowed Permit2 to take from it, does not count: it cannot move
+ * this wallet's coin.
+ */
+async function coinTakenBy(reading: CoinReading, to: string, data: Hex, relayed = false, depth = 0): Promise<bigint> {
+  const { chainId, wallet, probes } = reading;
+  let taken = 0n;
+  for (const c of signedCallsIn(to, data)) taken += await coinTakenBy(reading, c.to, c.data as Hex, true);
   const selector = data.slice(2, 10).toLowerCase();
   if (CAP_MULTICALL_SHAPES[selector]) {
     if (depth > 0) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
     const calls = multicallList(to, data);
     if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
-    for (const c of calls) assertCoinTokenWithinNativeCap(chainId, to, c as Hex, relayed, depth + 1);
-    return;
+    for (const c of calls) taken += await coinTakenBy(reading, to, c as Hex, relayed, depth + 1);
+    return taken;
   }
-  const layout: CapLayout | undefined = CAP_LAYOUTS[selector] ?? (ERC3009_SELECTORS.has(selector) && (relayed || !ERC3009_RECEIVE_SELECTORS.has(selector)) ? { amountIndex: 2, what: 'ERC-3009 transfer' } : undefined);
-  if (!layout || layout.amountIndex < 0 || layout.wrappedNativeOnly) return;
+  const inWei = (raw: bigint, decimals: number): bigint => raw * 10n ** BigInt(18 - decimals);
+  const permit2 = Object.hasOwn(PERMIT2_AMOUNTS, selector) ? PERMIT2_AMOUNTS[selector] : undefined;
+  if (permit2) {
+    let entries: Permit2Take[];
+    try {
+      entries = permit2.read(decodeAbiParameters(permit2.params as never, ('0x' + data.slice(10)) as Hex) as readonly unknown[]);
+    } catch {
+      throw new Error(`Blocked by local guard: the Permit2 call (selector 0x${selector}) sent to ${to} could not be decoded, so what it takes of the chain's coin cannot be compared with AGENTWALLET_MAX_TX_NATIVE; refused.`);
+    }
+    for (const e of entries) {
+      const coin = e.owner.toLowerCase() === wallet ? nativeCoinToken(chainId, e.token) : undefined;
+      if (coin) taken += inWei(e.amount, coin.decimals);
+    }
+    return taken;
+  }
+  const signed = ERC3009_SELECTORS.has(selector) || selector === 'd505accf' || selector === '9fd5a6cf';
+  if (signed && ('0x' + data.slice(34, 74)).toLowerCase() !== wallet) return taken; // signed by another account
+  const layout: CapLayout | undefined = CAP_LAYOUTS[selector] ?? COIN_ONLY_LAYOUTS[selector] ?? (signed ? { amountIndex: 2, what: 'ERC-3009 transfer' } : undefined);
+  if (!layout || layout.amountIndex < 0 || layout.wrappedNativeOnly) return taken;
   // Permit2 approve and Aave withdraw name their token in the calldata.
-  const coin = nativeCoinToken(chainId, layout.tokenIndex === undefined ? to : '0x' + data.slice(10 + layout.tokenIndex * 64 + 24, 10 + (layout.tokenIndex + 1) * 64));
-  if (!coin) return;
+  let coin = nativeCoinToken(chainId, layout.tokenIndex === undefined ? to : '0x' + data.slice(10 + layout.tokenIndex * 64 + 24, 10 + (layout.tokenIndex + 1) * 64));
+  if (coin && !relayed && ERC3009_RECEIVE_SELECTORS.has(selector)) return taken; // it pays the wallet
+  // A signed call acts on the token it reaches, and a contract that is not a
+  // token can pass it on to the coin's: there the amount is read as the coin.
+  if (!coin && signed) {
+    const key = to.toLowerCase();
+    const probe = probes.get(key) ?? await probeTokenDecimals(chainId, to as Address);
+    probes.set(key, probe);
+    if (probe === 'unreachable') throw new Error(`Blocked by local guard: the RPC for chain ${chainId} could not be reached to tell whether ${to} is a token, so what the signed call sent there takes of the chain's coin cannot be compared with AGENTWALLET_MAX_TX_NATIVE. Nothing was signed; retry once the node answers.`);
+    if (probe === 'not-a-token') coin = NATIVE_COIN_TOKENS[chainId];
+  }
+  if (!coin) return taken;
   const word = data.slice(10 + layout.amountIndex * 64, 10 + (layout.amountIndex + 1) * 64);
   if (word.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (amount word has ${word.length / 2} bytes, expected 32).`);
-  assertWithinNativeCap(BigInt('0x' + word) * 10n ** BigInt(18 - coin.decimals));
+  return taken + inWei(BigInt('0x' + word), coin.decimals);
 }
+
+/* The Permit2 calls that name their tokens inside a struct or a list, with
+   how to read what each takes: its permits, and its transfers in all three
+   forms. A signed transfer is read at the amount permitted, which is the
+   most that can be asked for. approve is in CAP_LAYOUTS. */
+const P2_TOKEN = { type: 'tuple', components: [{ type: 'address' }, { type: 'uint256' }] };
+const P2_DETAILS = { type: 'tuple', components: [{ type: 'address' }, { type: 'uint160' }, { type: 'uint48' }, { type: 'uint48' }] };
+const P2_MOVE = { type: 'tuple', components: [{ type: 'address' }, { type: 'uint256' }] }; // (to, requestedAmount)
+const P2_WITNESS = [{ type: 'bytes32' }, { type: 'string' }];
+const listOf = (t: { components: unknown[] }) => ({ type: 'tuple[]', components: t.components });
+const permitOf = (t: unknown) => ({ type: 'tuple', components: [t, { type: 'uint256' }, { type: 'uint256' }] }); // (permitted, nonce, deadline)
+const grantOf = (t: unknown) => ({ type: 'tuple', components: [t, { type: 'address' }, { type: 'uint256' }] });  // (details, spender, sigDeadline)
+type Pair = readonly [string, bigint, ...unknown[]];
+/** What a Permit2 call takes of one token, and the account it takes it from. */
+interface Permit2Take { owner: string; token: string; amount: bigint }
+const pairOf = (owner: unknown, p: Pair): Permit2Take => ({ owner: String(owner), token: String(p[0]), amount: BigInt(p[1]) });
+/** One token, or a list, in the struct at argument i; the owner is argument o. */
+const oneIn = (i: number, o: number) => (a: readonly unknown[]) => [pairOf(a[o], (a[i] as readonly unknown[])[0] as Pair)];
+const eachIn = (i: number, o: number) => (a: readonly unknown[]) => ((a[i] as readonly unknown[])[0] as readonly Pair[]).map((p) => pairOf(a[o], p));
+const PERMIT2_AMOUNTS: Record<string, { params: readonly unknown[]; read: (a: readonly unknown[]) => Permit2Take[] }> = {
+  '2b67b570': { params: [{ type: 'address' }, grantOf(P2_DETAILS), { type: 'bytes' }], read: oneIn(1, 0) },                                    // permit, one token
+  '2a2d80d1': { params: [{ type: 'address' }, grantOf(listOf(P2_DETAILS)), { type: 'bytes' }], read: eachIn(1, 0) },                           // permit, a batch
+  '002a3e3a': { params: [{ type: 'address' }, grantOf(listOf(P2_DETAILS)), { type: 'bytes' }], read: eachIn(1, 0) },                           // permitBatch
+  '36c78516': { params: [{ type: 'address' }, { type: 'address' }, { type: 'uint160' }, { type: 'address' }], read: (a) => [{ owner: String(a[0]), token: String(a[3]), amount: BigInt(a[2] as bigint) }] }, // transferFrom
+  '0d58b1db': { params: [{ type: 'tuple[]', components: [{ type: 'address' }, { type: 'address' }, { type: 'uint160' }, { type: 'address' }] }],
+    read: (a) => (a[0] as ReadonlyArray<readonly unknown[]>).map((t) => ({ owner: String(t[0]), token: String(t[3]), amount: BigInt(t[2] as bigint) })) },        // transferFrom, a batch
+  '30f28b7a': { params: [permitOf(P2_TOKEN), P2_MOVE, { type: 'address' }, { type: 'bytes' }], read: oneIn(0, 2) },                            // permitTransferFrom
+  edd9444b: { params: [permitOf(listOf(P2_TOKEN)), listOf(P2_MOVE), { type: 'address' }, { type: 'bytes' }], read: eachIn(0, 2) },             // permitTransferFrom, a batch
+  '137c29fe': { params: [permitOf(P2_TOKEN), P2_MOVE, { type: 'address' }, ...P2_WITNESS, { type: 'bytes' }], read: oneIn(0, 2) },             // permitWitnessTransferFrom
+  fe8ec1a7: { params: [permitOf(listOf(P2_TOKEN)), listOf(P2_MOVE), { type: 'address' }, ...P2_WITNESS, { type: 'bytes' }], read: eachIn(0, 2) }, // the same, a batch
+};
 
 /** The calls a multicall wraps; throws when they cannot be decoded. */
 function multicallList(to: string, data: string): readonly string[] {
@@ -714,6 +812,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
   d8fbe994: { amountIndex: 2, what: 'token transfer (transferFromAndCall)' }, // transferFromAndCall(address,address,uint256)
   c1d34b89: { amountIndex: 2, what: 'token transfer (transferFromAndCall)' }, // transferFromAndCall(address,address,uint256,bytes)
   be45fd62: { amountIndex: 1, what: 'token transfer (ERC-223)' },             // transfer(address,uint256,bytes)
+  e1d6aceb: { amountIndex: 1, what: 'token transfer (transferWithComment)' }, // transferWithComment(address,uint256,string), the Celo tokens (1.14.43)
   // WETH9 calls, priced only when `to` is the chain's own wrapped-native
   // contract (wrappedNativeOnly). deposit() carries its amount as msg.value,
   // not in calldata, hence amountIndex -1; withdraw(uint256) has it at word 0.
@@ -741,7 +840,8 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * contract; the same selectors on any other token stay refused.
  */
 async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: AllowanceHoldOwner, batchTotals?: Map<string, bigint>) {
-  assertCoinTokenWithinNativeCap(chainId, to, data); // the native cap binds the coin's own token contract whether or not a token cap is set (1.14.42)
+  if (depth === 0) assertNoBatchPrecompile(chainId, to, data);
+  if (depth === 0) await assertCoinTokenWithinNativeCap(chainId, to, data, valueWei); // the native cap binds the coin's own token contract whether or not a token cap is set (1.14.42); it reads the whole call at once
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -825,6 +925,15 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       throw new Error(
         `Blocked by local guard: calldata selector 0x${selector} is a Permit2 function aimed at ${to}, which is not the Permit2 deployment this guard knows for chain ${chainId}; ` +
         `refused rather than let through uncapped. Only the operator can allow it (AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1).`
+      );
+    }
+    // A signed transfer does not need an approval: a contract that is not a
+    // token can pass it on to the token it was signed for, which the calldata
+    // does not name, so there is no figure to compare with the cap (1.14.43).
+    if (ERC3009_SELECTORS.has(selector)) {
+      throw new Error(
+        `Blocked by local guard: calldata selector 0x${selector} is an ERC-3009 signed transfer aimed at ${to}, which is not a token contract and could pass it on to the token it was signed for; ` +
+        `AGENTWALLET_MAX_TX_TOKEN cannot tell which token that is, so it is refused rather than let through uncapped. Only the operator can allow it (AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1).`
       );
     }
     return; // an ordinary contract call; it can only pull what an existing approval allows (see the note above)
