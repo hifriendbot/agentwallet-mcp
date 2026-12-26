@@ -27,10 +27,12 @@ export function wrappedNativeAddress(chainId: number): string | undefined {
  * of a separate token. This is not a wrapped coin: nothing is deposited
  * first. Celo, its Sepolia testnet, Metis, Stable and the Arc testnet were
  * read on chain (balanceOf equal to the native balance, transfer callable);
- * the Moonbeam family documents the same contract as a precompile. Polygon's
+ * the Moonbeam family documents the same contract as a precompile. The rows
+ * added in 1.14.44 were read the same way. On a chain that is not here the
+ * local guard asks the contract itself (coinAt in local-wallet.ts). Polygon's
  * 0x...1010 is left out, since it moves only what is sent along as value, and
  * so is Mantle's, whose transfer is disabled. `decimals` is the token's own
- * figure: two of them show an 18-decimal coin at 6.
+ * figure: some of them show an 18-decimal coin at 6.
  */
 export const NATIVE_COIN_TOKENS: Record<number, { address: string; decimals: number }> = {
   42220:    { address: '0x471EcE3750Da237f93B8E339c536989b8978a438', decimals: 18 }, // Celo
@@ -41,6 +43,18 @@ export const NATIVE_COIN_TOKENS: Record<number, { address: string; decimals: num
   1287:     { address: '0x0000000000000000000000000000000000000802', decimals: 18 }, // Moonbase Alpha
   988:      { address: '0x779Ded0c9e1022225f8E0630b35a9b54bE713736', decimals: 6 },  // Stable
   5042002:  { address: '0x3600000000000000000000000000000000000000', decimals: 6 },  // Arc testnet
+  1440000:  { address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', decimals: 18 }, // XRPL EVM (1.14.44, as are the rows below)
+  1449000:  { address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', decimals: 18 }, // XRPL EVM testnet
+  3338:     { address: '0x0000000000000000000000000000000000000809', decimals: 18 }, // peaq
+  9990:     { address: '0x0000000000000000000000000000000000000809', decimals: 18 }, // peaq agung testnet
+  5042:     { address: '0x3600000000000000000000000000000000000000', decimals: 6 },  // Arc
+  59902:    { address: '0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000', decimals: 18 }, // Metis Sepolia
+  1408:     { address: '0x0000000000000000000000000000000000000802', decimals: 18 }, // VFlow
+  1783:     { address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', decimals: 18 }, // KiiChain
+  4207:     { address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', decimals: 18 }, // Layer Edge
+  8118:     { address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', decimals: 18 }, // Shardeum
+  2391:     { address: '0xD4949664cD82660AaE99bEdc034a0deA8A0bd517', decimals: 18 }, // TAC Saint Petersburg testnet
+  9005:     { address: '0xD4949664cD82660AaE99bEdc034a0deA8A0bd517', decimals: 18 }, // Lithosphere
 };
 
 /** The entry above when `token` is the contract the chain's own coin moves through, else undefined. */

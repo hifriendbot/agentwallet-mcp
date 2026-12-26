@@ -285,29 +285,106 @@ function assertWithinNativeCap(valueWei: bigint, what = 'transaction value') {
  * 1.14.43; until then each was compared with the cap by itself).
  */
 async function assertCoinTokenWithinNativeCap(chainId: number, to: string, data: Hex, valueWei: bigint): Promise<void> {
-  if (!NATIVE_COIN_TOKENS[chainId] || !(process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim()) return;
-  const taken = await coinTakenBy({ chainId, wallet: getLocalAddress().toLowerCase(), probes: new Map() }, to, data);
+  const capped = Boolean((process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim());
+  const listed = Boolean(NATIVE_COIN_TOKENS[chainId]);
+  const budgeted = !listed && coinBudgetOn(chainId);
+  if (listed ? !capped : Boolean(DEFAULT_RPC[chainId]) || !(capped || budgeted)) return;
+  const taken = await coinTakenBy({ chainId, wallet: getLocalAddress().toLowerCase(), probes: new Map(), coins: new Map(), wrapped: 0 }, to, data);
+  if (taken > 0n && budgeted) {
+    throw new Error(
+      `Blocked by local guard: the token contract this call uses appears to be the coin of chain ${chainId} itself, since its balanceOf equals the wallet's native balance, ` +
+      `and native_budget.${chainId} does not count that contract. Nothing was signed. To send the coin, send it as the transaction's value. ` +
+      `A separate token that only happens to have the same balance is told apart as soon as either balance changes.`
+    );
+  }
   if (taken > 0n) assertWithinNativeCap(valueWei + taken, `what the transaction takes of the chain's coin (${valueWei} wei as its value and ${taken} wei through the coin's token contract)`);
+}
+
+/** Whether the spend policy budgets the coin of a chain; index.ts, which holds the policy, says so. */
+let coinBudgetOn: (chainId: number) => boolean = () => false;
+export function setCoinBudgetCheck(fn: (chainId: number) => boolean): void { coinBudgetOn = fn; }
+
+/** Polygon's own contract for its coin moves only what is sent along as value, which the caps read already. */
+const COIN_MOVED_AS_VALUE = '0x0000000000000000000000000000000000001010';
+
+/** The node ran the call and it failed in a way that is no revert: old contracts end an unknown call with INVALID, and nodes word that each in their own way. */
+const executionFailed = (err: unknown): boolean => {
+  const e = err as { code?: unknown; message?: string; details?: string; shortMessage?: string };
+  return [-32000, -32003, -32015, -32603].includes(Number(e?.code)) &&
+    /invalid ?opcode|InvalidFEOpcode|InvalidCode\(|DesignatedInvalid|invalid instruction|invalid ?jump|stack ?underflow|execution (unsuccessful|failed)|VM error occurs while running smart contract/i.test([e?.message, e?.details, e?.shortMessage].filter(Boolean).join(' '));
+};
+
+/**
+ * The chain's coin, when `token` is a contract it moves through. On a chain
+ * in NATIVE_COIN_TOKENS that is the entry. A chain the operator added may
+ * have such a contract that is not in the table, and is asked: where a
+ * contract that shows 6 to 18 decimals has the wallet's native balance as
+ * its balance of the wallet, a transfer there takes the coin (1.14.44). The
+ * native balance is read before and after, and either may match, so a block
+ * in between does not hide the contract; a balance that keeps changing
+ * refuses, and so does a node that cannot be asked. A contract with fewer
+ * decimals than the coin shows 0 for less than its smallest unit, and is not
+ * recognised then.
+ */
+async function coinAt(reading: CoinReading, token: string): Promise<{ decimals: number } | undefined> {
+  const { chainId, wallet, coins, probes } = reading;
+  if (NATIVE_COIN_TOKENS[chainId]) return nativeCoinToken(chainId, token);
+  const key = token.toLowerCase();
+  if (key === COIN_MOVED_AS_VALUE) return undefined;
+  if (coins.has(key)) return coins.get(key);
+  const { pub } = clients(chainId);
+  const silent = () => new Error(`Blocked by local guard: the RPC for chain ${chainId} could not be reached to tell whether ${token} moves the chain's own coin. Nothing was signed; retry once the node answers.`);
+  const ask = async (data: string): Promise<unknown> => {
+    try { return await pub.request({ method: 'eth_call', params: [{ to: key, data }, 'latest'] } as never); } catch (e) {
+      if (classifyDecimalsError(e) === 'unreachable' && !executionFailed(e)) throw silent();
+      return '0x'; // it was asked, and has no such function
+    }
+  };
+  const native = async (): Promise<bigint> => { try { return await pub.getBalance({ address: wallet as Address }); } catch { throw silent(); } };
+  const probe = probes.get(key) ?? await probeTokenDecimals(chainId, key as Address);
+  probes.set(key, probe);
+  if (probe === 'unreachable' && await ask(DECIMALS_SELECTOR) !== '0x') throw silent();
+  let coin: { decimals: number } | undefined;
+  if (typeof probe === 'number' && probe >= 6 && probe <= 18) {
+    const scale = 10n ** BigInt(18 - probe);
+    for (let tries = 0; ; tries++) {
+      const before = await native();
+      const held = await ask(`0x70a08231${wallet.slice(2).padStart(64, '0')}`);
+      if (typeof held !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(held) || BigInt(held) === 0n) break;
+      const after = await native();
+      if (BigInt(held) === before / scale || BigInt(held) === after / scale) { coin = { decimals: probe }; break; }
+      if (before === after) break;
+      if (tries === 3) throw new Error(`Blocked by local guard: the wallet's native balance on chain ${chainId} kept changing while ${token} was compared with it, so whether that contract moves the chain's own coin could not be told. Nothing was signed; retry.`);
+    }
+  }
+  coins.set(key, coin);
+  return coin;
 }
 
 /**
  * The Batch precompile of the Moonbeam family runs its list as the wallet
  * itself, transfers of the coin and calls to any contract alike, and is sent
  * with a value of 0. Neither cap can hold what it does, so while one is set
- * its calls are sent one by one (1.14.43).
+ * its calls are sent one by one (1.14.43). Other chains built on the same
+ * framework have it too, at an address of their own (peaq at 0x...0805,
+ * VFlow at 0x...0808), so on every chain but the built-in ones it is known
+ * by its functions at a precompile address (1.14.44).
  */
-const BATCH_PRECOMPILE = '0x0000000000000000000000000000000000000808';
-const BATCH_PRECOMPILE_CHAINS = new Set([1284, 1285, 1287]);
+const PRECOMPILE_ADDRESS = /^0x0{36}[0-9a-f]{4}$/;
 const BATCH_PRECOMPILE_SELECTORS = new Set(['79df4b9c', 'cf0491c7', '96e292b8']); // batchSome, batchSomeUntilFailure, batchAll
 function assertNoBatchPrecompile(chainId: number, to: string, data: string): void {
-  if (!BATCH_PRECOMPILE_CHAINS.has(chainId) || to.toLowerCase() !== BATCH_PRECOMPILE || !BATCH_PRECOMPILE_SELECTORS.has(data.slice(2, 10).toLowerCase())) return;
+  if (DEFAULT_RPC[chainId] || !PRECOMPILE_ADDRESS.test(to.toLowerCase()) || !BATCH_PRECOMPILE_SELECTORS.has(data.slice(2, 10).toLowerCase())) return;
   const set = ['AGENTWALLET_MAX_TX_NATIVE', ...(envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false) ? [] : ['AGENTWALLET_MAX_TX_TOKEN'])].filter((k) => (process.env[k] || '').trim());
   if (!set.length) return;
   throw new Error(`Blocked by local guard: the Batch precompile of chain ${chainId} runs a list of calls and coin transfers as the wallet itself, which ${set.join(' and ')} cannot hold together; refused. Send each call as its own transaction.`);
 }
 
-/** One reading of a transaction: the chain, the wallet, and what each contract said about its decimals, asked once. */
-interface CoinReading { chainId: number; wallet: string; probes: Map<string, DecimalsProbe> }
+/** One reading of a transaction: the chain, the wallet, and what each contract said about its decimals and about being the coin, asked once. */
+interface CoinReading { chainId: number; wallet: string; probes: Map<string, DecimalsProbe>; coins: Map<string, { decimals: number } | undefined>; /** Calls read out of multicalls so far. */ wrapped: number }
+/** The most calls read out of the multicalls of one transaction. */
+const COIN_READ_MAX_CALLS = 2048;
+/* The transfers that name the account they take from: transferFrom, transferFromAndCall in both forms, operatorSend. */
+const FROM_ANOTHER_ACCOUNT_SELECTORS = new Set(['23b872dd', 'd8fbe994', 'c1d34b89', '62ad1b83']);
 /* More calls of the coin's own contract that take it from the caller. */
 const COIN_ONLY_LAYOUTS: Record<string, CapLayout> = {
   '42966c68': { amountIndex: 0, what: 'burn' }, // burn(uint256)
@@ -328,9 +405,15 @@ async function coinTakenBy(reading: CoinReading, to: string, data: Hex, relayed 
   for (const c of signedCallsIn(to, data)) taken += await coinTakenBy(reading, c.to, c.data as Hex, true);
   const selector = data.slice(2, 10).toLowerCase();
   if (CAP_MULTICALL_SHAPES[selector]) {
-    if (depth > 0) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
+    // A list inside a list is refused, except at a contract that is not the coin's on a chain that is not in the
+    // table: there one level more is read, since such a call went out until 1.14.44. The number of calls read is
+    // bounded for the whole transaction.
+    const elsewhere = !NATIVE_COIN_TOKENS[chainId] && !(await coinAt(reading, to));
+    if (depth > (elsewhere ? 1 : 0)) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall${elsewhere ? ' that wraps one more' : ''}; refused rather than read to any depth.`);
     const calls = multicallList(to, data);
-    if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
+    const most = elsewhere ? AGGREGATE_MAX_CALLS : CAP_MULTICALL_MAX_CALLS;
+    reading.wrapped += calls.length;
+    if (calls.length > most || reading.wrapped > COIN_READ_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${most} this guard will read in one list or the ${COIN_READ_MAX_CALLS} in one transaction; refused.`);
     for (const c of calls) taken += await coinTakenBy(reading, to, c as Hex, relayed, depth + 1);
     return taken;
   }
@@ -344,21 +427,26 @@ async function coinTakenBy(reading: CoinReading, to: string, data: Hex, relayed 
       throw new Error(`Blocked by local guard: the Permit2 call (selector 0x${selector}) sent to ${to} could not be decoded, so what it takes of the chain's coin cannot be compared with AGENTWALLET_MAX_TX_NATIVE; refused.`);
     }
     for (const e of entries) {
-      const coin = e.owner.toLowerCase() === wallet ? nativeCoinToken(chainId, e.token) : undefined;
+      const coin = e.owner.toLowerCase() === wallet ? await coinAt(reading, e.token) : undefined;
       if (coin) taken += inWei(e.amount, coin.decimals);
     }
     return taken;
   }
   const signed = ERC3009_SELECTORS.has(selector) || selector === 'd505accf' || selector === '9fd5a6cf';
   if (signed && ('0x' + data.slice(34, 74)).toLowerCase() !== wallet) return taken; // signed by another account
+  // A transfer out of another account, on an allowance it gave this wallet, takes nothing from this one (1.14.44).
+  const from = data.slice(10, 74);
+  if (FROM_ANOTHER_ACCOUNT_SELECTORS.has(selector) && from.length === 64 && '0x' + from.slice(24).toLowerCase() !== wallet) return taken;
   const layout: CapLayout | undefined = CAP_LAYOUTS[selector] ?? COIN_ONLY_LAYOUTS[selector] ?? (signed ? { amountIndex: 2, what: 'ERC-3009 transfer' } : undefined);
   if (!layout || layout.amountIndex < 0 || layout.wrappedNativeOnly) return taken;
-  // Permit2 approve and Aave withdraw name their token in the calldata.
-  let coin = nativeCoinToken(chainId, layout.tokenIndex === undefined ? to : '0x' + data.slice(10 + layout.tokenIndex * 64 + 24, 10 + (layout.tokenIndex + 1) * 64));
+  // Permit2 approve and Aave withdraw name their token in the calldata. A short word is refused, as the amount word is below.
+  const tokenWord = layout.tokenIndex === undefined ? undefined : data.slice(10 + layout.tokenIndex * 64, 10 + (layout.tokenIndex + 1) * 64);
+  if (tokenWord !== undefined && tokenWord.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (token word has ${tokenWord.length / 2} bytes, expected 32).`);
+  let coin = await coinAt(reading, tokenWord === undefined ? to : '0x' + tokenWord.slice(24));
   if (coin && !relayed && ERC3009_RECEIVE_SELECTORS.has(selector)) return taken; // it pays the wallet
   // A signed call acts on the token it reaches, and a contract that is not a
   // token can pass it on to the coin's: there the amount is read as the coin.
-  if (!coin && signed) {
+  if (!coin && signed && NATIVE_COIN_TOKENS[chainId]) {
     const key = to.toLowerCase();
     const probe = probes.get(key) ?? await probeTokenDecimals(chainId, to as Address);
     probes.set(key, probe);
@@ -682,7 +770,7 @@ const ADDITIVE_APPROVAL_SELECTORS = new Set(['39509351', 'd73dd623']);
    keeps the hold. */
 const ALLOWANCE_HOLD_MS = 5 * 60 * 1000;
 /** One send's handle on the holds it wrote; `nonce` is set once the send has taken one, `mined` once the chain has used it. */
-export interface AllowanceHoldOwner { nonce?: number; mined?: boolean; /** Set by an allowance increase: the check repeated once the send has its nonce (1.14.38). */ recheck?: (nonce: number) => Promise<void> }
+export interface AllowanceHoldOwner { nonce?: number; mined?: boolean; /** Set by an allowance increase: the check repeated once the send has its nonce (1.14.38). */ recheck?: (nonce: number) => Promise<void>; /** What the increases of this send add for each token and spender, by hold key (1.14.44). */ added?: Map<string, bigint>; /** A dry run: its holds are kept here, where no send sees them (1.14.44). */ dry?: Map<string, bigint> }
 type AllowanceHold = { total: bigint; until: number; owner: AllowanceHoldOwner };
 const allowanceHolds = new Map<string, AllowanceHold[]>();
 const holdCounts = (h: AllowanceHold, now: number): boolean => h.until > now || (h.owner.nonce !== undefined && !h.owner.mined);
@@ -749,6 +837,7 @@ function heldAllowance(key: string): bigint {
   return live.reduce((most, h) => (h.total > most ? h.total : most), 0n);
 }
 function holdAllowance(key: string, total: bigint, owner: AllowanceHoldOwner): void {
+  if (owner.dry) { if (total > (owner.dry.get(key) ?? 0n)) owner.dry.set(key, total); return; }
   heldAllowance(key); // drops what has lapsed, so a key that is only ever written cannot grow without bound
   allowanceHolds.set(key, [...(allowanceHolds.get(key) ?? []), { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner }]);
 }
@@ -1029,7 +1118,9 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     }
     // Read after the await and written before the next one, so two sends
     // checked at the same moment cannot both start from the same figure.
-    const pending = heldAllowance(holdKey);
+    const dry = hold?.dry?.get(holdKey) ?? 0n;
+    const held = heldAllowance(holdKey);
+    const pending = held > dry ? held : dry;
     const total = (pending > current ? pending : current) + amount;
     if (total > capRaw) {
       throw new Error(
@@ -1071,6 +1162,13 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       // on one key are bounded together by a shared spend policy, not by
       // this cap.
       const earlier = hold.recheck; // a multicall may carry several increases; each is asked again
+      // The increases of one batch are mined together, so for one spender they
+      // are compared with the cap as their sum. The second reading leaves out
+      // this send's own holds, and compared each with the cap by itself, so an
+      // allowance that had grown in between was counted under one of them alone
+      // (until 1.14.44).
+      const added = (hold.added ??= new Map<string, bigint>());
+      added.set(holdKey, (added.get(holdKey) ?? 0n) + amount);
       hold.recheck = async (nonce: number): Promise<void> => {
         if (earlier) await earlier(nonce);
         let ahead: number | null;
@@ -1094,14 +1192,17 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         }
         const nowMs = Date.now();
         const others = (allowanceHolds.get(holdKey) ?? []).filter((h) => h.owner !== hold && holdCounts(h, nowMs)).reduce((most, h) => (h.total > most ? h.total : most), 0n);
-        const totalNow = (others > allowanceNow ? others : allowanceNow) + amount;
+        const adds = added.get(holdKey) ?? amount;
+        const totalNow = (others > allowanceNow ? others : allowanceNow) + adds;
         if (totalNow > capRaw) {
           throw new Error(
-            `Blocked by local guard: ${layout.what} of ${amount} base units would leave a standing allowance of ${totalNow} base units for ${spender}, ` +
+            `Blocked by local guard: ${layout.what} of ${adds} base units${adds === amount ? '' : ' (the increases of this transaction together)'} would leave a standing allowance of ${totalNow} base units for ${spender}, ` +
             `above AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals): the allowance changed while this send was being checked. Nothing was signed. ` +
             `Use approve with an absolute amount; the cap itself is the operator's to change.`
           );
         }
+        // The next increase starts from what this one will leave, not from what it was first expected to (1.14.44).
+        for (const h of allowanceHolds.get(holdKey) ?? []) if (h.owner === hold && totalNow > h.total) h.total = totalNow;
       };
     }
   } else if (hold && amount > 0n && (selector === 'f3995c67' || selector === 'c2e3140a')) {
@@ -1170,7 +1271,22 @@ const OP_ORACLE_ABI = parseAbi([
   'function getOperatorFee(uint256 gasUsed) view returns (uint256)',
 ]);
 
-/** What an OP Stack chain takes from the sender beside gas, in the chain's own coin. */
+/**
+ * Rollups that are not OP Stack ones and take an L1 data fee beside gas all
+ * the same, from a fee oracle of their own (1.14.44): Scroll, and Morph,
+ * which is built on it and keeps the oracle at another address. Until then
+ * only the OP Stack address was asked, so on these the data fee counted as
+ * zero. A chain the
+ * operator added that is in neither set is asked at the OP Stack address
+ * first and, where there is no oracle, at Morph's and then at Scroll's.
+ */
+const SCROLL_ORACLE: Address = '0x5300000000000000000000000000000000000002';
+const MORPH_ORACLE: Address = '0x530000000000000000000000000000000000000f';
+const SCROLL_STYLE_CHAINS: Record<number, Address> = { 534352: SCROLL_ORACLE, 534351: SCROLL_ORACLE, 2818: MORPH_ORACLE, 2910: MORPH_ORACLE };
+/** Stands in for the signature, which is not made yet and is part of what the chain posts: no zero byte, so its size is never understated. */
+const FULL_SIGNATURE = { r: `0x${'ff'.repeat(32)}`, s: `0x${'ff'.repeat(32)}`, yParity: 1 } as const;
+
+/** What a rollup takes from the sender beside gas, in the chain's own coin. */
 type RollupFees = { l1: bigint; operator: bigint };
 
 /**
@@ -1213,6 +1329,8 @@ async function rollupFees(
   tx: { to: Address; value: bigint; data?: Hex; gas: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint; gasPrice?: bigint },
 ): Promise<RollupFees | null> {
   if (NO_L1_FEE_CHAINS.has(chainId)) return null;
+  const own = SCROLL_STYLE_CHAINS[chainId];
+  if (own) return scrollStyleFee(chainId, pub, tx, own);
   // The nonce is not known yet; the largest one that still fits four bytes stands in, so the size is never understated by it.
   const shared = { chainId, to: tx.to, value: tx.value, gas: tx.gas, nonce: 0xffffffff, ...(tx.data ? { data: tx.data } : {}) };
   const unsigned = tx.gasPrice !== undefined
@@ -1242,16 +1360,50 @@ async function rollupFees(
       if (OP_STACK_CHAINS.has(chainId)) throw e;
       const code = await pub.getCode({ address: OP_GAS_PRICE_ORACLE });
       if (code && code !== '0x') throw e;
-      return null;
+      fee = null;
     }
   }
-  if (fee === null) return OP_STACK_CHAINS.has(chainId) ? { l1: 0n, operator: 0n } : null;
+  if (fee === null) {
+    if (OP_STACK_CHAINS.has(chainId)) return { l1: 0n, operator: 0n };
+    // No OP Stack oracle: the chain may be one built on Scroll (1.14.44).
+    // Morph's address is asked first: Morph has another contract at Scroll's.
+    return await scrollStyleFee(chainId, pub, tx, MORPH_ORACLE) ?? await scrollStyleFee(chainId, pub, tx, SCROLL_ORACLE);
+  }
   if (L1_FEE_RATIO_CHAINS.has(chainId)) {
     const ratio = await read(encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'tokenRatio' }));
     if (ratio === null || ratio === 0n) throw new Error('the fee oracle gave no rate for the coin the fee is taken in');
     fee *= ratio;
   }
   return { l1: fee, operator: await operatorFee(pub, tx.gas) };
+}
+
+/**
+ * The L1 data fee as Scroll's oracle, or one built on it, gives it for these
+ * bytes; null when there is no contract at `oracle`. The whole signed
+ * transaction is what the chain charges for, so it is measured with a
+ * signature of full size in place. An oracle that is there and cannot be read
+ * throws, and the caller refuses the send (1.14.44).
+ */
+async function scrollStyleFee(
+  chainId: number,
+  pub: PublicClient,
+  tx: { to: Address; value: bigint; data?: Hex; gas: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint; gasPrice?: bigint },
+  oracle: Address,
+): Promise<RollupFees | null> {
+  const shared = { chainId, to: tx.to, value: tx.value, gas: tx.gas, nonce: 0xffffffff, ...(tx.data ? { data: tx.data } : {}) };
+  const signed = tx.gasPrice !== undefined
+    ? serializeTransaction({ ...shared, type: 'legacy', gasPrice: tx.gasPrice }, { r: FULL_SIGNATURE.r, s: FULL_SIGNATURE.s, v: BigInt(chainId) * 2n + 36n })
+    : serializeTransaction({ ...shared, type: 'eip1559', maxFeePerGas: tx.maxFeePerGas ?? 0n, maxPriorityFeePerGas: tx.maxPriorityFeePerGas ?? 0n }, FULL_SIGNATURE);
+  try {
+    const out = (await pub.call({ to: oracle, data: encodeFunctionData({ abi: OP_ORACLE_ABI, functionName: 'getL1Fee', args: [signed] }) })).data ?? '0x';
+    if (out === '0x') return null;
+    if (!/^0x[0-9a-fA-F]{64}$/.test(out)) throw new Error('the fee oracle did not answer with a number');
+    return { l1: BigInt(out), operator: 0n };
+  } catch (e) {
+    const code = await pub.getCode({ address: oracle }); // a node may answer a call to an address with no code with an error
+    if (code && code !== '0x') throw e;
+    return null;
+  }
 }
 
 /**
@@ -1338,7 +1490,7 @@ async function localSendGuarded(
   // priced the call on answers it gave before it was known to serve this
   // chain. The call is priced again on what it says now; nothing is signed
   // on a figure from another chain (1.14.20).
-  if (!chainKnown && data && data !== '0x') { releaseAllowanceHolds(hold); hold.recheck = undefined; await assertWithinTokenCap(chainId, to, data, valueWei, 0, hold); }
+  if (!chainKnown && data && data !== '0x') { releaseAllowanceHolds(hold); hold.recheck = undefined; hold.added = undefined; await assertWithinTokenCap(chainId, to, data, valueWei, 0, hold); }
   const { pub, wallet } = clients(chainId);
   const account = getLocalAccount();
   const base = { account, to, value: valueWei, ...(data ? { data } : {}) };
@@ -1468,7 +1620,7 @@ export async function localSimulate(chainId: number, to: Address, valueWei: bigi
   try { assertWithinNativeCap(valueWei); guards.native_cap = 'ok'; } catch (e) { return refuse('native_cap', e); }
   if (data && data !== '0x') {
     if (!/^0x([0-9a-fA-F]{2})*$/.test(data)) return refuse('calldata', new Error(`calldata is not even-length 0x hex (${data.length} chars)`));
-    try { await assertWithinTokenCap(chainId, to, data, valueWei); guards.token_cap = 'ok'; } catch (e) { return refuse('token_cap', e); }
+    try { await assertWithinTokenCap(chainId, to, data, valueWei, 0, { dry: new Map() }); guards.token_cap = 'ok'; } catch (e) { return refuse('token_cap', e); }
   }
   try { await assertRpcServesChain(chainId); guards.rpc_chain = 'ok'; } catch (e) { return refuse('rpc', e); }
   const { pub } = clients(chainId);

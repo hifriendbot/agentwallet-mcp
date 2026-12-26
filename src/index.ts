@@ -91,7 +91,7 @@ import {
   splAccountRent,
   solanaPaymentCapRefusal,
 } from './local-solana.js';
-import { localSimulate, envSwitch, SWITCH_ENV, localPaymentCapRefusal } from './local-wallet.js';
+import { localSimulate, setCoinBudgetCheck, envSwitch, SWITCH_ENV, localPaymentCapRefusal } from './local-wallet.js';
 import {
   loadPolicy, describePolicy, hostAllowed, recipientAllowed, targetAllowed, contractDenied, unknownCallAllowed, namedTokenCallAllowed, deniedCalldataWord, deniedContractWord, unpricedRule, unpricedRefusedByWord, chainAllowed, assetAllowed, perHostRules, perPaymentLimit, toolAllowed, unknownToolEntry, hostOf,
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
@@ -140,6 +140,7 @@ try {
   process.exit(1);
 }
 const POL = () => POLICY.policy;
+setCoinBudgetCheck((chainId) => Boolean(POL().native_budget?.[String(chainId)]));
 
 /** The limits a spend is checked against; the host rule only for x402 payments. */
 function limitsFor(host: string | null): Limits {
@@ -2850,7 +2851,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.43',
+    version: '1.14.44',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
