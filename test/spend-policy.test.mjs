@@ -737,12 +737,12 @@ console.log('\n1.14.3: a refused local sign_transaction is voided, never counted
 // case-insensitive regex over the message, so every refused sign stayed counted
 // and ten refusals ate a whole day's native budget; the eleventh legitimate
 // spend was then refused by the budget. Eleven refused signs must all get the
-// local-mode refusal, none a budget refusal, and the ledger must void them all.
+// local-mode refusal, none a budget refusal, and since 1.14.42 none leaves a line
+// on the ledger: the request is refused before anything is reserved.
 const signLedger = join(dir, 'local-sign-ledger.jsonl');
 const signEnv = { ...baseEnv, AGENTWALLET_LEDGER: signLedger };
 const tenthOfBudget = '1000000000000000'; // 0.001 ETH; native_budget for 8453 is 0.01 a day, so ten fill it
-// Ten in one session (the SDK runs them concurrently, so all ten are reserved
-// before the first void lands), then the eleventh alone in a fresh session,
+// Ten in one session (the SDK runs them concurrently), then the eleventh alone in a fresh session,
 // which is the reporter's sequence: ten failures, then the spend that used to
 // be refused for a budget nothing had spent.
 const signCall = { name: 'sign_transaction', arguments: { wallet_id: 1, to: DEAD, value: tenthOfBudget, chain_id: 8453 } };
@@ -761,10 +761,9 @@ check('the eleventh, after ten failures worth a full day of budget, is still not
   assert.ok(!/budget/i.test(t), 'the failed signs consumed the budget: ' + t);
 });
 const signList = await callTools([{ name: 'list_payments', arguments: { limit: 20 } }, { name: 'spend_policy', arguments: {} }], signEnv, { waitMs: 7000 });
-check('every refused sign is on the ledger as void and the native budget is untouched', () => {
+check('no refused sign is on the ledger and the native budget is untouched', () => {
   const lp = textOf(signList.responses.find((x) => x.id === 100));
-  assert.equal(lp.payments.length, 11, JSON.stringify(lp.payments));
-  for (const p of lp.payments) { assert.equal(p.tool, 'sign_transaction'); assert.equal(p.outcome, 'void', JSON.stringify(p)); }
+  assert.equal(lp.payments.length, 0, JSON.stringify(lp.payments));
   const sp = textOf(signList.responses.find((x) => x.id === 101));
   assert.equal(sp.budgets.native['8453'].daily.spent, '0');
   assert.equal(sp.budgets.native['8453'].daily.remaining, '0.01');

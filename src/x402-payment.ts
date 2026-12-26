@@ -14,7 +14,7 @@
  * from a trusted source and the declared value is only ever used to detect a
  * mismatch and refuse.
  */
-import { wrappedNativeAddress } from './wrapped-native.js';
+import { wrappedNativeAddress, nativeCoinToken } from './wrapped-native.js';
 import { canonicalHost } from './policy.js';
 
 export interface X402AcceptLike {
@@ -298,6 +298,9 @@ export function lookupTrustedDecimals(chainId: number, token: string): number | 
   // guard asserts it). The registry carried WETH for Base only, so mainnet WETH
   // was priced by the RPC, which could say 36 (2026-10-04 round 4).
   if (wrappedNativeAddress(chainId)?.toLowerCase() === token.toLowerCase()) return 18;
+  // The token contract through which a chain's own coin moves (1.14.42).
+  const coin = nativeCoinToken(chainId, token);
+  if (coin) return coin.decimals;
   const spl = TRUSTED_SPL_DECIMALS[token];
   if (typeof spl === 'number') return spl;
   const forChain = TRUSTED_DECIMALS[chainId];
@@ -460,7 +463,7 @@ export interface ApprovalWant {
  */
 export function approvalResourceUrl(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + canonicalPath(u.pathname).replace(/@/g, '%40'); // otherwise the spelling authorizationResource keys on (1.14.25)
+  return canonicalOrigin(u) + canonicalEscapes(u.pathname).replace(/@/g, '%40'); // otherwise the spelling authorizationResource keys on (1.14.25)
 }
 
 /**
@@ -480,22 +483,25 @@ export function approvalResourceUrl(url: string): string {
  */
 export function authorizationResource(url: string): string {
   const u = new URL(url);
-  return canonicalOrigin(u) + canonicalPath(u.pathname) + u.search;
+  return canonicalOrigin(u) + canonicalEscapes(u.pathname) + canonicalEscapes(u.search.replace(/%(?![0-9a-fA-F]{2})/g, '%25')); // a "%" that starts no escape is a "%", and must not become one when the character after it is decoded
 }
 
 /**
- * 1.14.23: a path with its percent-encoding normalised as RFC 3986 section
- * 6.2.2 describes. An escape of an unreserved character (a letter, a digit,
+ * 1.14.23: a path, and since 1.14.42 a query, with its percent-encoding
+ * normalised as RFC 3986 section 6.2.2 describes. An escape of an unreserved character (a letter, a digit,
  * "-", ".", "_" or "~") is that character, so "/it%65m" is "/item", and the
  * hex digits of every other escape are upper-cased, so "/a%2fb" is "/a%2Fb".
  * The URL parser leaves both as written, which made each spelling a
  * resource of its own to the one-live-authorization guard. Nothing else is
  * decoded: "%2F" is not "/", and "%2565" stays "%2565" (the text "%65", not
- * "e"). The query is left exactly as written, order included, because a
- * server may give either a meaning.
+ * "e"). In a query "+" stays "+", "%20" stays "%20" and the order of the
+ * parameters stays as written, because a server may give each a meaning;
+ * until 1.14.42 the escapes in it were left alone too, so "?id=%31" was a
+ * second resource beside "?id=1". This is the key only: the request goes out
+ * as the caller wrote it.
  */
-function canonicalPath(pathname: string): string {
-  return pathname.replace(/%[0-9a-fA-F]{2}/g, (esc) => {
+function canonicalEscapes(text: string): string {
+  return text.replace(/%[0-9a-fA-F]{2}/g, (esc) => {
     const ch = String.fromCharCode(parseInt(esc.slice(1), 16));
     return /^[A-Za-z0-9._~-]$/.test(ch) ? ch : esc.toUpperCase();
   });

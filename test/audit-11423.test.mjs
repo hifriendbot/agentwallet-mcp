@@ -792,13 +792,13 @@ await check('an escape of an unreserved character is that character, and the hex
   assert.equal(authorizationResource(shop + '/caf%c3%a9'), shop + '/caf%C3%A9');
   assert.equal(authorizationResource(shop + '/it%65m?id=1'), authorizationResource(shop + '/item?id=1'));
 });
-await check('controls: nothing else is decoded, and the query is left as written', () => {
+await check('controls: nothing else is decoded, and the order of the query is left as written', () => {
   const shop = 'https://shop.example';
   assert.notEqual(authorizationResource(shop + '/a%2Fb'), authorizationResource(shop + '/a/b'));
   assert.equal(authorizationResource(shop + '/it%2565m'), shop + '/it%2565m');
   assert.notEqual(authorizationResource(shop + '/it%2565m'), authorizationResource(shop + '/item'));
   assert.equal(authorizationResource(shop + '/100%25'), shop + '/100%25');
-  assert.equal(authorizationResource(shop + '/item?q=%65&r=%2f'), shop + '/item?q=%65&r=%2f');
+  assert.equal(authorizationResource(shop + '/item?q=%65&r=%2f'), shop + '/item?q=e&r=%2F'); // a query is normalised as a path is since 1.14.42
   assert.notEqual(authorizationResource(shop + '/item?a=1&b=2'), authorizationResource(shop + '/item?b=2&a=1'));
   for (const other of ['/Item', '/item/', '/items', '/item;v=1']) assert.notEqual(authorizationResource(shop + other), authorizationResource(shop + '/item'), other);
 });

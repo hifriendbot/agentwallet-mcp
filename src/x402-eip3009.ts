@@ -221,14 +221,16 @@ export function generatePaymentId(): string {
 /**
  * x402 v2 "payment-identifier" extension: the server may ask for a client-chosen
  * id so it can de-duplicate retries. The 402's extensions are echoed back with
- * info.id filled in. Other extensions pass through untouched.
+ * info.id filled in. The id is the client's to choose, so one the server put
+ * there is replaced (1.14.42; it was echoed). Other extensions pass through
+ * untouched.
  */
 export function withPaymentIdentifier(extensions?: Record<string, unknown>, id?: string): Record<string, unknown> | null {
   if (!extensions || typeof extensions !== 'object') return null;
   const out: Record<string, unknown> = { ...extensions };
   const pid = out['payment-identifier'] as { info?: { required?: boolean; id?: string } } | undefined;
   if (pid && typeof pid === 'object' && pid.info && typeof pid.info === 'object') {
-    out['payment-identifier'] = { ...pid, info: { ...pid.info, id: pid.info.id || id || generatePaymentId() } };
+    out['payment-identifier'] = { ...pid, info: { ...pid.info, id: id || generatePaymentId() } };
   }
   return out;
 }
@@ -271,7 +273,7 @@ export function parsePaymentRequired(
    coerced value (2026-10-04 round 2). Numeric amounts are kept as strings. */
 const MAX_ACCEPTS = 64;
 /** An all-uppercase hex address is not an EIP-55 checksum and viem refuses it at signing; lowercase has no checksum to fail (round 3). Mixed case is kept: it IS a checksum. */
-function lowerIfAllCaps<T>(v: T): T {
+export function lowerIfAllCaps<T>(v: T): T {
   return (typeof v === 'string' && /^0x[0-9A-F]{40}$/.test(v) && /[A-F]/.test(v)) ? (v.toLowerCase() as unknown as T) : v;
 } // a bound on the picker's work, well above anything a real server lists
 export function sanitizeRequired(req: X402PaymentRequired): X402PaymentRequired {

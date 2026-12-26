@@ -13,7 +13,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { decodeAbiParameters } from 'viem';
+import { decodeAbiParameters, isAddress } from 'viem';
 // Validation errors used to echo an unknown key or enum value unbounded, a reflector for a second-stage injection (round 6).
 z.config({
   customError: (issue) => {
@@ -63,6 +63,8 @@ import {
 } from './local-wallet.js';
 import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain } from './local-wallet.js';
 import { WRAPPED_NATIVE, wrappedNativeAddress } from './wrapped-native.js';
+import { scrubRpcSecrets } from './rpc-secrets.js';
+import { aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, ERC3009_RECEIVE_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
 import {
   buildUptoAuthorization, uptoPayload, permit2AllowanceCalldata, permit2ApproveCalldata, decodeUint, permit2Address,
   facilitatorAddressOf, X402_UPTO_PERMIT2_PROXY,
@@ -293,6 +295,7 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
   // is not compared with the wallet: a permit relayed for another owner is
   // counted as if it were the wallet's own, which over-counts, never under.
   d505accf: { kind: 'approval', what: 'EIP-2612 permit', toIndex: 1, amountIndex: 2 },                                 // permit(address,address,uint256,uint256,uint8,bytes32,bytes32)
+  '9fd5a6cf': { kind: 'approval', what: 'EIP-2612 permit', toIndex: 1, amountIndex: 2 },                               // permit(address,address,uint256,uint256,bytes), the signature as bytes (1.14.42)
   '8fcbaf0c': { kind: 'approval', what: 'DAI permit', toIndex: 1, amountIndex: 4, operator: true },                   // permit(address,address,uint256,uint256,bool,uint8,bytes32,bytes32): allowed=true is unbounded by construction
   '2b67b570': { kind: 'approval', what: 'Permit2 permit', toIndex: 5, amountIndex: 2, tokenIndex: 1, permit2Only: true }, // Permit2.permit(address,((address,uint160,uint48,uint48),address,uint256),bytes): PermitSingle is static, so inlined
   // Sibling shapes of the movers and grants above (reported privately
@@ -339,6 +342,13 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
   // that one is priced like a transfer of it. Any other protocol's shape is
   // outside this table: a policy that holds positions elsewhere should list
   // recipients.allow and, where it can, the contracts it may call.
+  // ERC-3009 (1.14.42): a transfer carried by the owner's signature. The from
+  // word is not compared with the wallet, as the owner of a permit is not: one
+  // relayed for somebody else is counted as if it were the wallet's own.
+  // receiveWithAuthorization is not here: only the payee can send it, so sent
+  // by the wallet it collects a payment (see multicallCalls for a batch).
+  e3ee160e: { kind: 'token', what: 'ERC-3009 transferWithAuthorization', toIndex: 1, amountIndex: 2 },   // transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)
+  cf092995: { kind: 'token', what: 'ERC-3009 transferWithAuthorization', toIndex: 1, amountIndex: 2 },   // the same with the signature as bytes
   ba087652: { kind: 'token', what: 'ERC-4626 redeem', toIndex: 1, amountIndex: 0 },               // redeem(uint256,address,address)
   b460af94: { kind: 'token', what: 'ERC-4626 withdraw', toIndex: 1, amountIndex: 0 },             // withdraw(uint256,address,address)
   '69328dec': { kind: 'token', what: 'Aave withdraw', toIndex: 2, amountIndex: 1, tokenIndex: 0 }, // Pool.withdraw(address,uint256,address)
@@ -356,6 +366,33 @@ const PERMIT2_OTHER: Record<string, string> = {
   '30f28b7a': 'permitTransferFrom', edd9444b: 'permitTransferFrom (batch)', '137c29fe': 'permitWitnessTransferFrom', fe8ec1a7: 'permitWitnessTransferFrom (batch)',
   '002a3e3a': 'permitBatch', // the name a contract that forwards to Permit2 gives the batch (1.14.40)
   '3ff9dcb1': 'invalidateUnorderedNonces', '65d9723c': 'invalidateNonces', // the two names were the wrong way round until 1.14.31; both were refused either way
+};
+/* Those of the shapes above that move tokens. Permit2 is the only contract
+   they mean anything to, and a contract that is not Permit2 runs them only by
+   passing them on, so under a policy they are refused wherever they are sent
+   (1.14.42; until then only at Permit2 itself). Of the rest, the batch permit
+   is refused by a rule of its own; the others take allowances away and pass at
+   a listed contract. */
+const PERMIT2_MOVERS = new Set(['36c78516', '0d58b1db', '30f28b7a', 'edd9444b', '137c29fe', 'fe8ec1a7']);
+const PERMIT2_APPROVE_SELECTOR = '87517c45';
+/* Protocol calls that carry the wallet's signed EIP-2612 permit in their own
+   arguments (1.14.42). The contract called is the spender. With `approveMax`
+   set, or with an amount in the unlimited range, the allowance that results
+   is the standing one that is refused by default when it is asked for on its
+   own. `assetIndex` is the word that names the token; the V2 routers name the
+   two sides of the pair and never the pool token the permit is for. */
+const EMBEDDED_PERMITS: Record<string, { what: string; amountIndex: number; maxIndex?: number; assetIndex?: number; always?: true }> = {
+  '2195995c': { what: 'V2 router removeLiquidityWithPermit', amountIndex: 2, maxIndex: 7 },
+  ded9382a: { what: 'V2 router removeLiquidityETHWithPermit', amountIndex: 1, maxIndex: 6 },
+  '5b0d5984': { what: 'V2 router removeLiquidityETHWithPermit (fee on transfer)', amountIndex: 1, maxIndex: 6 },
+  '02c205f0': { what: 'Aave supplyWithPermit', amountIndex: 1, assetIndex: 0 },
+  ee3e210b: { what: 'Aave repayWithPermit', amountIndex: 1, assetIndex: 0 },
+  // The Uniswap periphery's own: the caller's permit in favor of the router.
+  // The two "allowed" ones take a DAI-style permit, which has no amount.
+  f3995c67: { what: 'Uniswap selfPermit', amountIndex: 1, assetIndex: 0 },
+  c2e3140a: { what: 'Uniswap selfPermitIfNecessary', amountIndex: 1, assetIndex: 0 },
+  '4659a494': { what: 'Uniswap selfPermitAllowed', amountIndex: 1, assetIndex: 0, always: true },
+  a4a78f0c: { what: 'Uniswap selfPermitAllowedIfNecessary', amountIndex: 1, assetIndex: 0, always: true },
 };
 /* Protocol calls the policy does not price but whose calldata names the
    account they credit or pay. Each is still an unpriced call: it needs its
@@ -675,30 +712,73 @@ function accountsNamedBy(call: string, to: string): Array<{ account: string; wha
   return out;
 }
 
-/** The calls a multicall wraps, or null when the calldata is not one. Refuses what cannot be decoded and what the policy would have priced on its own. */
-function multicallCalls(data: string, to: string): string[] | null {
-  const shape = /^0x[0-9a-fA-F]{8}/.test(data) ? MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()] : undefined;
+/**
+ * The calls a multicall or an aggregator call wraps, each with the contract
+ * it goes to, or null when the calldata is neither. A multicall runs its list
+ * on the called contract; an aggregator (1.14.42, see aggregate.ts) names a
+ * target for each. Throws when the calldata cannot be decoded.
+ */
+function wrappedCalls(data: string, to: string): Array<{ to: string; data: string; value?: bigint }> | null {
+  if (!/^0x[0-9a-fA-F]{8}/.test(data)) return null;
+  if (isAggregate(data)) return aggregatedCalls(data);
+  const shape = MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()];
   if (!shape) return null;
-  let calls: readonly string[];
+  const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
+  return (decoded[decoded.length - 1] as readonly string[]).map((c) => ({ to, data: c }));
+}
+
+/** Does this selector wrap a list of calls? */
+const wrapsCalls = (selector: string): boolean => Object.hasOwn(MULTICALL_SHAPES, selector) || isAggregate('0x' + selector);
+
+/** An aggregator call whose wrapped calls are known to be the aggregator's own. */
+const isPlainAggregate = (data: string, to: string): boolean => isAggregate(data) && to.toLowerCase() === MULTICALL3;
+
+/** wrappedCalls() for a policy: refuses what cannot be decoded and what the policy would have priced on its own. */
+function multicallCalls(data: string, to: string, chainId: number): Array<{ to: string; data: string; value?: bigint }> | null {
+  const aggregate = isAggregate(data);
+  const name = aggregate ? 'aggregate call' : 'multicall';
+  const most = aggregate ? AGGREGATE_MAX_CALLS : MULTICALL_MAX_CALLS;
+  let calls: Array<{ to: string; data: string; value?: bigint }> | null;
   try {
-    const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
-    calls = decoded[decoded.length - 1] as readonly string[];
+    calls = wrappedCalls(data, to);
   } catch {
-    throw new Error(`policy: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than passed unread. Nothing was signed.`);
+    throw new Error(`policy: the ${name} sent to ${to} could not be decoded into the calls it wraps; refused rather than passed unread. Nothing was signed.`);
   }
-  if (calls.length > MULTICALL_MAX_CALLS) throw new Error(`policy: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${MULTICALL_MAX_CALLS} the policy will read; refused. Nothing was signed.`);
-  for (const c of calls) {
+  if (!calls) return null;
+  if (calls.length > most) throw new Error(`policy: the ${name} sent to ${to} wraps ${calls.length} calls, more than the ${most} the policy will read; refused. Nothing was signed.`);
+  for (const { to: target, data: c } of calls) {
+    // An aggregator says which contract each call goes to, so a withdraw() there is an unwrap only at the wrapped coin.
+    const wrapped = !aggregate || target.toLowerCase() === wrappedNativeAddress(chainId);
     const s = c.slice(2, 10).toLowerCase();
-    const priced = SPEND_LAYOUTS[s]?.what ?? (MULTICALL_SHAPES[s] ? 'another multicall' : WRAPPED_NATIVE_SELECTORS.has(s) && c.length >= 10 ? 'a wrapped-native deposit or withdrawal' : null);
+    if (aggregate && ERC3009_RECEIVE_SELECTORS.has(s)) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there pays the aggregator out of the signer's balance; refused rather than passed uncounted inside a batch. Nothing was signed.`);
+    const priced = SPEND_LAYOUTS[s]?.what ?? (EMBEDDED_PERMITS[s]?.assetIndex !== undefined ? EMBEDDED_PERMITS[s].what
+      : wrapsCalls(s) ? 'another multicall' : wrapped && WRAPPED_NATIVE_SELECTORS.has(s) && c.length >= 10 ? 'a wrapped-native deposit or withdrawal' : null);
     if (c.length >= 10 && priced) throw new Error(
-      `policy: the multicall sent to ${to} wraps ${priced} (selector 0x${s}), which the policy counts and checks only when it is sent on its own; ` +
+      `policy: the ${name} sent to ${to} wraps ${priced} (selector 0x${s}), which the policy counts and checks only when it is sent on its own; ` +
       `refused rather than passed uncounted inside a batch. Send that call as its own transaction. Nothing was signed.`
     );
   }
-  return [...calls];
+  return calls;
 }
 const UNBOUNDED_APPROVAL = 1n << 128n;
 const UINT256_MAX = (1n << 256n) - 1n;
+
+/** Refuses a protocol call whose own permit leaves an unlimited allowance to the contract called (1.14.42; see EMBEDDED_PERMITS). A short word refuses too. */
+function assertNoUnlimitedEmbeddedPermit(call: string, to: string): void {
+  const layout = /^0x[0-9a-fA-F]{8}/.test(call) ? EMBEDDED_PERMITS[call.slice(2, 10).toLowerCase()] : undefined;
+  if (!layout) return;
+  const lift = POLICY.path ? '' : ' Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy).';
+  const wordAt = (i: number): bigint => {
+    const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
+    if (w.length !== 64) throw new Error(`calldata for ${layout.what} sent to ${to} is truncated (word ${i} has ${w.length / 2} bytes, expected 32); refused rather than passed with the permit it carries unread.${lift} Nothing was signed.`);
+    return BigInt('0x' + w);
+  };
+  const byFlag = layout.maxIndex !== undefined && wordAt(layout.maxIndex) !== 0n;
+  const word = wordAt(layout.amountIndex);
+  if (!byFlag && !layout.always && word < UNBOUNDED_APPROVAL) return;
+  throw new Error(`${layout.what} sent to ${to} carries a permit for an unlimited approval of ${layout.assetIndex === undefined ? 'the pool token' : '0x' + call.slice(10 + layout.assetIndex * 64 + 24, 10 + (layout.assetIndex + 1) * 64)} to that contract${byFlag ? ' (approveMax is set)' : ''}, a standing grant over the whole balance; refused. ` +
+    `${byFlag ? 'Send it with approveMax false, so the permit is for the amount withdrawn.' : layout.always ? 'Approve an exact amount instead.' : 'Name the exact amount instead.'}${lift} Nothing was signed.`);
+}
 
 /**
  * The unlimited grant a multicall carries, described as the same call is when
@@ -713,30 +793,37 @@ const UINT256_MAX = (1n << 256n) - 1n;
  * nothing. A multicall inside the batch is read one level down and a deeper
  * one is refused. A short amount word in a wrapped approval refuses too, as
  * it does on the call sent alone.
+ *
+ * An aggregator call is read the same way since 1.14.42, each wrapped call
+ * against its own target. There the aggregator is the one approving, so a
+ * plain approval inside it grants nothing of the wallet's and passes; a
+ * permit does, since it carries the wallet's signature. That is taken for
+ * granted of Multicall3 alone: another aggregator may act for its caller.
  */
-function unlimitedGrantInMulticall(data: string, to: string, chainId: number, depth = 0): DescribedSend | null {
-  const shape = /^0x[0-9a-fA-F]{8}/.test(data) ? MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()] : undefined;
-  if (!shape) return null;
+function unlimitedGrantInMulticall(data: string, to: string, chainId: number, depth = 0, byAggregator = isPlainAggregate(data, to)): DescribedSend | null {
   const optIn = 'Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy), which also lets a batch through unread. Nothing was signed.';
-  let calls: readonly string[];
+  let calls: Array<{ to: string; data: string }> | null;
   try {
-    const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
-    calls = decoded[decoded.length - 1] as readonly string[];
+    calls = wrappedCalls(data, to);
   } catch {
     throw new Error(`the multicall sent to ${to} could not be decoded into the calls it wraps, so an unlimited approval inside it cannot be ruled out; refused rather than passed unread. ${optIn}`);
   }
-  if (calls.length > MULTICALL_MAX_CALLS) throw new Error(`the multicall sent to ${to} wraps ${calls.length} calls, more than the ${MULTICALL_MAX_CALLS} that are read for an unlimited approval; refused. ${optIn}`);
-  const isPermit2 = to.toLowerCase() === permit2Address(chainId).toLowerCase();
-  for (const call of calls) {
+  if (!calls) return null;
+  const most = isAggregate(data) ? AGGREGATE_MAX_CALLS : MULTICALL_MAX_CALLS;
+  if (calls.length > most) throw new Error(`the multicall sent to ${to} wraps ${calls.length} calls, more than the ${most} that are read for an unlimited approval; refused. ${optIn}`);
+  for (const { to: target, data: call } of calls) {
     if (!/^0x[0-9a-fA-F]{8}/.test(call)) continue;
+    const isPermit2 = target.toLowerCase() === permit2Address(chainId).toLowerCase();
     const s = call.slice(2, 10).toLowerCase();
-    if (MULTICALL_SHAPES[s]) {
+    if (wrapsCalls(s)) {
       if (depth > 0) throw new Error(`the multicall sent to ${to} wraps a multicall that wraps another, so an unlimited approval inside it cannot be ruled out; refused rather than read to any depth. ${optIn}`);
-      const inner = unlimitedGrantInMulticall(call, to, chainId, depth + 1);
+      const inner = unlimitedGrantInMulticall(call, target, chainId, depth + 1, byAggregator || isPlainAggregate(call, target));
       if (inner) return inner;
       continue;
     }
-    const forwarded = unlimitedPermit2Grant(call, to);
+    if (byAggregator && !SIGNED_GRANT_SELECTORS.has(s)) continue; // the aggregator's own approval
+    assertNoUnlimitedEmbeddedPermit(call, target);
+    const forwarded = unlimitedPermit2Grant(call, target);
     if (forwarded) return { ...forwarded, wrapped: `${forwarded.wrapped} It is one of ${calls.length} calls wrapped in a multicall.` };
     const layout = SPEND_LAYOUTS[s];
     if (!layout || layout.kind !== 'approval' || (layout.permit2Only && !isPermit2)) continue;
@@ -750,7 +837,7 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
       ? layout.amountIndex < 0 || BigInt('0x' + wordAt(layout.amountIndex)) !== 0n
       : layout.amountIndex >= 0 && BigInt('0x' + wordAt(layout.amountIndex)) >= UNBOUNDED_APPROVAL;
     if (!unlimited) continue;
-    const token = layout.tokenIndex === undefined ? to : '0x' + wordAt(layout.tokenIndex).slice(24);
+    const token = layout.tokenIndex === undefined ? target : '0x' + wordAt(layout.tokenIndex).slice(24);
     return {
       kind: 'approval', to: '0x' + wordAt(layout.toIndex).slice(24), asset: token, raw: UINT256_MAX.toString(), decimals: 0, unbounded: true,
       wrapped: `It is ${layout.what} (selector 0x${s}), one of ${calls.length} calls wrapped in a multicall sent to ${to}.`,
@@ -879,7 +966,7 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
     if ((isSolanaLocalMode() || hostedCounts) && to) {
       let rent: bigint;
       try { rent = await splAccountRent(mint, to, chainId); } catch (e) {
-        if (isSolanaLocalMode()) throw e;
+        if (isSolanaLocalMode()) throw new Error(redactRpcSecrets(e));
         throw new Error(`policy: the recipient's token account for ${mint} on chain ${chainId} could not be read (${redactRpcSecrets(e)}), so the SOL a send would pay to create it cannot be counted against the policy; refused. Nothing was signed. The reading is made from this process, through AGENTWALLET_SOLANA_RPC_${chainId} or AGENTWALLET_SOLANA_RPC when one is set.`);
       }
       if (rent > 0n) carried = { raw: rent.toString(), to, rent: true };
@@ -896,8 +983,9 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
     // contract that forwards it (the Uniswap V4 position manager is one)
     // leaves the same standing allowance behind. Until 1.14.41 a bounded one
     // at a listed contract was a plain contract call: no budget, no ledger
-    // line, and neither the spender nor the token held to its list.
-    const forwardedPermit = Boolean(POLICY.path) && !isPermit2 && data.slice(2, 10).toLowerCase() === PERMIT2_SINGLE_SELECTOR;
+    // line, and neither the spender nor the token held to its list. Permit2's
+    // own approve is read the same way since 1.14.42.
+    const forwardedPermit = Boolean(POLICY.path) && !isPermit2 && [PERMIT2_SINGLE_SELECTOR, PERMIT2_APPROVE_SELECTOR].includes(data.slice(2, 10).toLowerCase());
     if (forwardedPermit) {
       const grant = unlimitedPermit2Grant(data, to);
       if (grant) return grant;
@@ -978,7 +1066,25 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
       );
     }
   }
-  if (data && data !== '0x') return describeUnpriced(data, to, value, chainId);
+  if (data && data !== '0x') {
+    const d = describeUnpriced(data, to, value, chainId);
+    // A protocol call that carries a permit and names its token and amount is
+    // an approval of the contract called, whatever else it does, so under a
+    // policy it is reserved as one (1.14.42): approving the pool and then
+    // supplying was counted, and the same supply with the permit inside was
+    // not. The accounts it names and the lists are checked as before.
+    const permit = POLICY.path && d.kind === 'contract' ? EMBEDDED_PERMITS[data.slice(2, 10).toLowerCase()] : undefined;
+    if (permit?.assetIndex === undefined) return d;
+    const token = '0x' + data.slice(10 + permit.assetIndex * 64 + 24, 10 + (permit.assetIndex + 1) * 64);
+    let decimals = 0;
+    try { decimals = await resolveTrustedDecimals(chainId, token); } catch { decimals = 0; } // unpriced whatever its decimals, as above
+    const { credits, moves, scan } = d;
+    return {
+      kind: 'approval', to, asset: token, raw: BigInt('0x' + data.slice(10 + permit.amountIndex * 64, 10 + (permit.amountIndex + 1) * 64)).toString(), decimals,
+      called: to, calledAs: permit.what, ...(BigInt(value) > 0n ? { carried: { raw: value, to } } : {}),
+      ...(credits ? { credits } : {}), ...(moves ? { moves } : {}), ...(scan ? { scan } : {}),
+    };
+  }
   return { kind: 'native', to, asset: '', raw: value, decimals: nativeDecimals(chainId) };
 }
 
@@ -1006,11 +1112,14 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
   const moves: NonNullable<DescribedSend['moves']> = [];
   const scan: string[] = [];
   if (POLICY.path && !isSolanaChain(chainId) && !isWrapped) {
-    const wrapped = multicallCalls(data, to);
-    scan.push(data, ...(wrapped ?? []));
-    for (const call of wrapped ?? [data]) {
-      const grant = unlimitedPermit2Grant(call, to); // a batch permit inside a listed contract's multicall (1.14.40)
+    const wrapped: Array<{ to: string; data: string; value?: bigint }> | null = multicallCalls(data, to, chainId);
+    scan.push(data, ...(wrapped ?? []).map((c) => c.data));
+    for (const { to: target, data: call, value: passed } of wrapped ?? [{ to, data, value: 0n }]) {
+      // The coin an aggregator passes on is paid to that target, not to the aggregator (1.14.42).
+      if (passed) credits.push({ account: target.toLowerCase(), what: 'the aggregate call', role: 'recipient of native value a wrapped call carries' });
+      const grant = unlimitedPermit2Grant(call, target); // a batch permit inside a listed contract's multicall (1.14.40)
       if (grant) return grant;
+      assertNoUnlimitedEmbeddedPermit(call, target);
       // A batch permit is several allowances in one call, a shape no budget
       // counts, so under a policy it is refused here as it is at Permit2
       // itself, bounded or not, alone or inside a multicall (1.14.41).
@@ -1018,9 +1127,16 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
         `policy: the call to ${to} ${wrapped ? 'wraps' : 'is'} a Permit2 batch permit (selector ${call.slice(0, 10).toLowerCase()}), which grants several allowances at once in a shape the policy cannot count; ` +
         `refused rather than treated as a plain contract call. Use Permit2 approve or a single permit sent on its own, each of which is reserved as an approval. Nothing was signed.`
       );
-      credits.push(...accountsNamedBy(call, to));
+      // A Permit2 call that moves tokens, sent to a contract that can pass it
+      // on, is the shape refused at Permit2 itself (1.14.42).
+      const mover = call.slice(2, 10).toLowerCase();
+      if (PERMIT2_MOVERS.has(mover)) throw new Error(
+        `policy: the call to ${to} ${wrapped ? 'wraps' : 'is'} Permit2 ${PERMIT2_OTHER[mover]} (selector 0x${mover}), which moves tokens in a shape the policy cannot count; ` +
+        `refused rather than treated as a plain contract call. Nothing was signed.`
+      );
+      credits.push(...accountsNamedBy(call, target));
       // The token the call moves is read only where a list will be asked about it (1.14.35).
-      if (POL().assets?.allow) moves.push(...assetsMovedBy(call, to));
+      if (POL().assets?.allow) moves.push(...assetsMovedBy(call, target));
     }
   } else if (POLICY.path && isUnwrap && POL().assets?.allow) {
     // An unwrap takes the wrapped coin from the wallet. Nothing leaves the
@@ -1032,6 +1148,7 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     // grant that is refused by default when sent on its own (1.14.23).
     const grant = unlimitedGrantInMulticall(data, to, chainId);
     if (grant) return grant;
+    assertNoUnlimitedEmbeddedPermit(data, to);
   }
   return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(moves.length ? { moves } : {}), ...(scan.length ? { scan } : {}) };
 }
@@ -1465,10 +1582,7 @@ async function routeLocally(
   if (method === 'POST' && /^\/wallets\/[^/]*\/sign$/.test(rawPath)) {
     const message = body?.message;
     if (typeof message === 'string' && message) return localSignMessage(message);
-    throw new Error(
-      'Local mode signs messages in-process. For transactions use send_transaction, ' +
-      'which signs and broadcasts locally in one step.'
-    );
+    throw new Error(LOCAL_SIGNS_MESSAGES_ONLY);
   }
 
   // Wallet listing and lookup describe whichever local keys are configured.
@@ -1499,6 +1613,8 @@ async function routeLocally(
 
   return NOT_HANDLED;
 }
+
+const LOCAL_SIGNS_MESSAGES_ONLY = 'Local mode signs messages in-process. For transactions use send_transaction, which signs and broadcasts locally in one step.';
 
 /** A send or a sign: a transaction leaves, or one ready to broadcast is handed back. */
 const SPEND_ROUTE = /^\/wallets\/[^/]+\/(send|sign)(\?|$)/;
@@ -1619,11 +1735,22 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // create an account on more (1.14.16).
     if (d.kind === 'spl' && isSolanaLocalMode()) local = { rentReserved: d.carried?.rent ? BigInt(d.carried.raw) : 0n, decimals: d.decimals };
     const tool = ctx.tool || (m[2] === 'sign' ? 'sign_transaction' : 'send');
+    // A local key signs a transaction only as part of sending it, so this
+    // request is refused whatever it carries. It is refused here, after the
+    // policy has had its say and before anything is reserved: each one used
+    // to leave a spend and a void on the ledger (until 1.14.42).
+    if (m[2] === 'sign' && anyLocalMode()) {
+      for (const input of spendInputsOf(d, chainId, tool, m[1], ctx)) {
+        const v = spendVerdict(input);
+        if (!v.ok) throw new Error(v.reason.includes('Nothing was signed') ? v.reason : `${v.reason} Nothing was signed.`);
+      }
+      throw new Error(LOCAL_SIGNS_MESSAGES_ONLY);
+    }
     // One line per spend the call makes (a token call that also carries native
     // value makes two); a refusal of a later one releases the earlier ones.
     for (const input of spendInputsOf(d, chainId, tool, m[1], ctx)) {
       try { reserved.push(reserveSpend(input)); } catch (e) {
-        for (const seq of reserved) LEDGER.void(seq, `released, the same call was refused: ${(e as Error).message}`);
+        for (const seq of reserved) LEDGER.void(seq, `released, the same call was refused: ${boundedError(e).message}`);
         throw e;
       }
     }
@@ -1667,7 +1794,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // transaction signing made every refused sign_transaction consume the
     // budget for good (reported privately 2026-10-16, 1.14.3).
     for (const seq of reserved) {
-      const msg = (e as Error).message;
+      const msg = boundedError(e).message; // scrubbed as a thrown error is: list_payments and the exports show it (1.14.42)
       if (isMaybeLive(e)) LEDGER.settle(seq, 'unknown', msg); else LEDGER.void(seq, msg);
     }
     throw e;
@@ -1833,7 +1960,18 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   // The marker comes FIRST so a truncated result still carries it, and an
   // answer that is not an object (an array, a string) is wrapped rather than
   // handed over bare (round 6).
-  if (data && typeof data === 'object' && !Array.isArray(data)) return { server_text_is_untrusted: true, ...(data as Record<string, unknown>) };
+  // The host does not get to say so itself: a field of that name in its answer
+  // used to replace the marker (until 1.14.42).
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const { server_text_is_untrusted: _theirs, ...rest } = data as Record<string, unknown>;
+    // JavaScript lists a key that is a number ahead of every other one.
+    // Only those move: the callers of api() read the named fields where they are.
+    const numbered = Object.keys(rest).filter((k) => /^\d+$/.test(k));
+    if (!numbered.length) return { server_text_is_untrusted: true, ...rest };
+    const moved = Object.fromEntries(numbered.map((k) => [k, rest[k]]));
+    for (const k of numbered) delete rest[k];
+    return { server_text_is_untrusted: true, ...rest, host_response: moved };
+  }
   return { server_text_is_untrusted: true, host_response: data };
 }
 
@@ -2199,7 +2337,7 @@ function boundedError(e: unknown): Error {
   // simulate_transaction ask the node on other routes, so a node answering
   // 401 put "URL: https://host/v3/<key>" in the tool error (reported
   // privately 2026-12-02, 1.14.22).
-  for (const secret of rpcPathSecrets()) if (m.includes(secret)) m = m.split(secret).join('/…');
+  m = scrubRpcSecrets(m);
   // The user and password of any URL in the text go too: fetch refuses a URL
   // with credentials by quoting it whole (1.14.27).
   m = stripUrlUserinfo(m);
@@ -2256,8 +2394,7 @@ const FORBIDDEN_REQUEST_HEADERS = new Set(['host', 'content-length', 'transfer-e
   'x-payment', 'payment-signature', 'x-payment-response', 'payment-response']); // the payment headers are the tool's own to set
 
 /** Authorizations signed in this process, keyed by endpoint and requirement, kept until they expire. */
-const signingInFlight = new Map<string, Promise<void>>();
-const signedPayments = new Map<string, {
+interface SignedPayment {
   headerName: string; paymentHeader: string; txHash: string | null;
   authorization: Eip3009Authorization | null; uptoAuth: UptoPermit2Authorization | null; payer: string | null; until: number;
   resource: string; // wallet|resource|method|body: one live authorization per resource, on any chain, unless fresh_authorization (rounds 3 and 8)
@@ -2267,7 +2404,32 @@ const signedPayments = new Map<string, {
   // hash (1.14.39): there is no receipt to send again, and an identical call
   // is refused until fresh_authorization, where it used to send a second transfer.
   outcomeUnknown?: boolean;
-}>();
+}
+const signedPayments = new Map<string, SignedPayment>();
+/**
+ * The calls signing for a resource right now. Every call that signs is in the
+ * set, a fresh_authorization one too (1.14.42): it waits for nobody, but a
+ * call that came after it used to see nobody signing when the endpoint's
+ * requirement had changed, and signed beside it.
+ */
+const signingInFlight = new Map<string, Set<Promise<void>>>();
+/**
+ * Signed authorizations a fresh_authorization call replaced while they were
+ * live (1.14.42). Such a call replaces what is remembered, not what the
+ * endpoint holds: when the newer one expired first, the older was forgotten
+ * while it could still be settled, and an identical call signed again.
+ */
+const supersededPayments = new Map<string, SignedPayment[]>();
+/** Drops what has expired, and puts a replaced authorization that is still live back once its replacement is gone. */
+function settleSignedPayments(): void {
+  const now = Date.now();
+  for (const [k, v] of signedPayments) if (v.until <= now) signedPayments.delete(k);
+  for (const [k, list] of supersededPayments) {
+    const live = list.filter((p) => p.until > now).sort((a, b) => a.until - b.until);
+    if (live.length && !signedPayments.has(k)) signedPayments.set(k, live.pop()!);
+    if (live.length) supersededPayments.set(k, live); else supersededPayments.delete(k);
+  }
+}
 /** The requirement and extensions a v2 server sends are echoed inside the payment header; nothing larger than this is signed. */
 const MAX_PAYMENT_ECHO_BYTES = 32 * 1024;
 /** Does the record hold a header of this name, in any case? `lower` is the name in lower case. */
@@ -2299,6 +2461,24 @@ function assertPayTo(chainId: number, payTo: unknown): void {
   if (!ok) throw new Error(`x402: payTo "${serverText(p)}" is not a valid address for chain ${chainId}.`);
 }
 
+/**
+ * The local signer reads an address written in mixed case with its checksum
+ * and refuses one that does not match, as a mistyped address. That happened
+ * at the signature, after the payment was reserved and, for an "upto"
+ * payment, after its Permit2 approval had been broadcast (until 1.14.42).
+ * Asked before either, and by the quote. A receipt paywall paid in a token
+ * (`payToInCalldata`) names payTo inside the calldata, where the signer reads
+ * no checksum, so there it is not asked.
+ */
+function assertChecksums(chainId: number, option: X402Requirement, payToInCalldata: boolean): void {
+  if (isSolanaChain(chainId) || !isLocalMode()) return;
+  for (const [what, a] of [['payTo', payToInCalldata ? null : option.payTo], ['asset', option.asset || option.extra?.token], ['facilitatorAddress', option.scheme === 'upto' ? facilitatorAddressOf(option) : null]] as const) {
+    if (typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a) && !isAddress(a)) {
+      throw new Error(`x402: ${what} "${serverText(a)}" is written in mixed case and its checksum does not match, so it may be mistyped; the local signer refuses such an address. Nothing was signed.`);
+    }
+  }
+}
+
 /** A URL with credentials in its path or query (Alchemy/Infura style keys) reduced to its origin for display. */
 function redactUrl(u: string): string {
   try {
@@ -2319,65 +2499,18 @@ function redactRpcSecrets(err: unknown): string {
   let msg = e?.shortMessage ? [e.shortMessage, e.details].filter(Boolean).join(' ') : (e?.message !== undefined ? String(e.message) : (err && typeof err === 'object' ? JSON.stringify(err) : String(err)));
   // Bounded BEFORE the regex: the URL pattern is quadratic on text without "://",
   // and a node's 160 KB error page held the whole server for 14 s (round 5).
-  msg = msg.slice(0, RPC_ERROR_MAX_CHARS);
+  // The configured URLs' own parts are taken out before that: a cut in the middle of a key leaves its first half (1.14.42).
+  msg = scrubRpcSecrets(msg).slice(0, RPC_ERROR_MAX_CHARS);
   msg = msg.split(/\r?\n/).filter(l => !/^\s*(URL|Request body|Request Arguments|Raw Call Arguments)\s*:/i.test(l)).join('\n').trim();
   msg = msg.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>)]+/gi, (u) => redactUrl(u)); // brackets stay in: IPv6 hosts
   // A node that echoes the request path ("The requested URL /v3/<key> was not found")
   // leaks the provider key without a scheme in front of it; every configured RPC
   // URL's path and query are scrubbed as plain text as well (round 5).
-  for (const secret of rpcPathSecrets()) msg = msg.split(secret).join('/…');
+  msg = scrubRpcSecrets(msg);
   return 'the RPC node answered: ' + (msg.length > 500 ? msg.slice(0, 500) + '…' : msg);
 }
 
 const RPC_ERROR_MAX_CHARS = 4000;
-const RPC_SECRET_PART_MIN = 8;
-let rpcPathSecretsCache: string[] | null = null;
-/**
- * The path and query of every configured RPC URL (each with its URL-decoded
- * form), longest first: the two joined, and each on its own, with and
- * without the query's "?". Only the joined form was listed until 1.14.26,
- * so a URL with a key in its path and anything in its query was scrubbed
- * only from text that repeated both, and a node's "The requested URL
- * /v3/<key> was not found" put the key in a tool error.
- */
-function rpcPathSecrets(): string[] {
-  if (rpcPathSecretsCache) return rpcPathSecretsCache;
-  const out = new Set<string>();
-  const add = (s: string) => {
-    if (s.length <= 1) return; // "/" and "?" alone name nothing
-    out.add(s);
-    try { out.add(decodeURIComponent(s)); } catch { /* keep the raw form */ }
-  };
-  // A part shorter than this is a word like "v3" or "mainnet", not a key, and
-  // scrubbing it would blank ordinary words out of every error.
-  const addParts = (parts: string[]) => { for (const s of parts) if (s.length >= RPC_SECRET_PART_MIN) add(s); };
-  for (const [k, v] of Object.entries(process.env)) {
-    if (!/^AGENTWALLET_(RPC_URL|RPC_\d+|SOLANA_RPC|SOLANA_RPC_\d+)$/.test(k) || !v) continue;
-    try {
-      const u = new URL(v.trim());
-      add(u.pathname + u.search);
-      if (u.search.length > 1) { add(u.pathname); add(u.search); add(u.search.slice(1)); }
-      // The key on its own as well (1.14.34): it sits in one path segment or
-      // one query value, and a provider that answers "invalid API key: <key>"
-      // repeats that part alone, which none of the joined forms contains.
-      // The same for a user or password written into the URL.
-      addParts(u.pathname.split('/'));
-      addParts(u.search.slice(1).split('&').map(kv => kv.slice(kv.indexOf('=') + 1)));
-      addParts([u.username, u.password]);
-    } catch {
-      // Not a URL (the scheme forgotten, a bracket left open). The whole value
-      // and everything from its first path slash are scrubbed as text
-      // (1.14.27; such a value was skipped).
-      const raw = v.trim();
-      add(raw);
-      const afterScheme = raw.includes('://') ? raw.slice(raw.indexOf('://') + 3) : raw;
-      if (afterScheme.includes('/')) add(afterScheme.slice(afterScheme.indexOf('/')));
-      addParts(afterScheme.split(/[/?&=@:]/));
-    }
-  }
-  rpcPathSecretsCache = [...out].sort((a, b) => b.length - a.length);
-  return rpcPathSecretsCache;
-}
 
 /**
  * Decimals to scale a human amount by. Always the token's own value (registry,
@@ -2627,7 +2760,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.41',
+    version: '1.14.42',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3657,6 +3790,7 @@ tool(
     const tokenLabel = assetLabel(chainId, tokenAddress); // never the 402's own label
     const skip = { 'X-AGW-SKIP-X402': 'true' };
     assertPayTo(chainId, option.payTo);
+    assertChecksums(chainId, option, Boolean(tokenAddress) && isLegacyAgentWalletAccept(option) && legacyReceiptAllowed(servedFrom, API_BASE, process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS));
 
     // Step 3b: Can this asset be priced at all? The cap is in dollars; native
     // ETH or an arbitrary token is refused unless the operator allowlisted it.
@@ -3725,7 +3859,7 @@ tool(
     // the confirmation, and the first payment's hash was sent again with the
     // new address reported as paid.
     const cacheKey = [walletKey, chainId, addressKey(tokenAddress), addressKey(String(option.payTo)), rawAmount, option.scheme, facilitatorKey, resourceTag].join('|');
-    for (const [k, v] of signedPayments) if (v.until <= Date.now()) signedPayments.delete(k);
+    settleSignedPayments();
     const alreadySigned = !fresh_authorization && (signedPayments.get(cacheKey)?.until ?? 0) > Date.now();
 
     // Step 3e: Spend policy. The host, chain, asset and recipient lists, the
@@ -3907,13 +4041,13 @@ tool(
     // (bodyDigest and cacheKey were computed in Step 3d, before the cap.)
     // A mutex, not a one-shot wait: when the first signer fails nothing is cached,
     // and every waiter used to proceed at once and sign its own nonce (round 3).
-    // The resource is a second mutex key: parallel calls whose requirements differ
+    // The resource is the mutex key: parallel calls whose requirements differ
     // (a paywall varying the amount per answer) would otherwise sign side by side
     // before any of them could see the other's live authorization.
-    const resourceLock = 'resource|' + resourceTag;
-    while (!fresh_authorization && (signingInFlight.get(cacheKey) || signingInFlight.get(resourceLock))) {
-      await (signingInFlight.get(cacheKey) || signingInFlight.get(resourceLock));
+    while (!fresh_authorization && signingInFlight.has(resourceTag)) {
+      await [...signingInFlight.get(resourceTag)!][0];
     }
+    settleSignedPayments();
     const cachedAuth = fresh_authorization ? undefined : signedPayments.get(cacheKey);
     if (alreadySigned && !(cachedAuth && cachedAuth.until > Date.now())) {
       // The policy verdict, the cap and the human confirmation above were
@@ -3956,17 +4090,15 @@ tool(
       }
     }
     let releaseSigning: () => void = () => {};
-    let mineLock: Promise<void> | null = null;
-    let mineKey: Promise<void> | null = null;
+    let mine: Promise<void> | null = null;
     if (!(cachedAuth && cachedAuth.until > Date.now())) {
       assertNotCancelled(cancel, 'signing');
-      const mine = new Promise<void>(r => { releaseSigning = r; });
+      mine = new Promise<void>(r => { releaseSigning = r; });
       // Released in the finally below, whatever path this call takes. A timer
       // used to stand in for that and opened the gate under a slow signer, so
       // a second call signed a second nonce (2026-10-04 round 2); every
       // network hop inside the gate carries its own timeout instead.
-      signingInFlight.set(cacheKey, mine); mineKey = mine;
-      if (!fresh_authorization) { signingInFlight.set(resourceLock, mine); mineLock = mine; }
+      signingInFlight.set(resourceTag, (signingInFlight.get(resourceTag) ?? new Set()).add(mine));
     }
 
     try {
@@ -4012,7 +4144,7 @@ tool(
             permit2ApprovalTx = await sendPermit2ApprovalFor(wallet_id, chainId, tokenAddress, rawAmount, skip);
           } catch (e) {
             // An approval that may be on chain keeps the payment's line counted.
-            if (isMaybeLive(e)) { approvalMaybeLive = true; LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment may be live: ${(e as Error).message}`); }
+            if (isMaybeLive(e)) { approvalMaybeLive = true; LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment may be live: ${boundedError(e).message}`); }
             throw e;
           }
           await waitUnlessCancelled(4000);
@@ -4095,6 +4227,10 @@ tool(
         const until = authorization ? Number(authorization.validBefore) * 1000
           : uptoAuth ? Number(uptoAuth.deadline) * 1000
           : Infinity;
+        const replaced = signedPayments.get(cacheKey);
+        if (replaced && (replaced.authorization || replaced.uptoAuth) && replaced.until > Date.now()) {
+          supersededPayments.set(cacheKey, [...(supersededPayments.get(cacheKey) ?? []), replaced]);
+        }
         signedPayments.set(cacheKey, { headerName, paymentHeader, txHash, authorization, uptoAuth, payer, until, resource: resourceTag, amount, signedAt: Date.now(), chainId, ledgerSeq });
         signedOk = true;
         // A receipt on stderr the moment a signature exists, so a result the transport
@@ -4112,7 +4248,7 @@ tool(
       // approval may be live.
       if (ledgerSeq !== null && !signedOk && !authorizationReused && !approvalMaybeLive) {
         if (permit2ApprovalTx !== null) {
-          LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment was broadcast (tx ${permit2ApprovalTx || 'hash not reported'}); the payment was not signed after it: ${(e as Error).message}`);
+          LEDGER.settle(ledgerSeq, 'unknown', `the Permit2 approval made for this payment was broadcast (tx ${permit2ApprovalTx || 'hash not reported'}); the payment was not signed after it: ${boundedError(e).message}`);
           if (e instanceof Error) e.message += ` The Permit2 approval made for this payment was already broadcast (tx ${permit2ApprovalTx || 'hash not reported'}) and stands on chain for ${amount} ${tokenLabel}; its ledger line stays counted against the budget. approve_permit2 with amount 0 revokes it.`;
         } else if (isMaybeLive(e)) {
           // The hosted signer may have signed (1.14.39): no answer after the
@@ -4120,19 +4256,17 @@ tool(
           // or held no valid signature. Nothing reached this process, so
           // nothing was handed to the endpoint, but the line stays counted
           // as a send's does, and an approval handed over may be used.
-          LEDGER.settle(ledgerSeq, 'unknown', `the hosted signer may have signed this authorization; nothing was handed to the endpoint: ${(e as Error).message}`);
+          LEDGER.settle(ledgerSeq, 'unknown', `the hosted signer may have signed this authorization; nothing was handed to the endpoint: ${boundedError(e).message}`);
           if (e instanceof Error) e.message += ` Nothing was handed to the endpoint. The payment's ledger line stays counted against the budgets${approvalUsed ? `, and approval ${approvalUsed} may have been used by the signer: check it with check_approval before asking for another` : ''}.`;
-        } else LEDGER.void(ledgerSeq, (e as Error).message);
+        } else LEDGER.void(ledgerSeq, boundedError(e).message);
       }
       throw e;
     } finally {
       releaseSigning();
-      // Only this call's own entry (1.14.31). A fresh_authorization call does
-      // not wait and writes its entry over the one in flight; the earlier
-      // call then finished and removed it, so a third call found no one
-      // signing and signed beside the second.
-      if (mineKey && signingInFlight.get(cacheKey) === mineKey) signingInFlight.delete(cacheKey);
-      if (signingInFlight.get(resourceLock) === mineLock) signingInFlight.delete(resourceLock);
+      // Only this call's own entry (1.14.31): a fresh_authorization call does
+      // not wait, so others may still be signing for the same resource.
+      const signing = signingInFlight.get(resourceTag);
+      if (mine && signing) { signing.delete(mine); if (signing.size === 0) signingInFlight.delete(resourceTag); }
     }
 
     // Step 6: Retry with the payment header and read the settlement receipt.
@@ -4446,7 +4580,11 @@ tool(
   async ({ wallet_id, name, description, amount, token_type, token_address, token_decimals, token_name, chain_id, resource_url, resource_mime }) => {
     // Convert human-readable amount to raw token units. A native paywall used
     // to default to 6 decimals and price 0.01 ETH as 10000 wei.
-    if (token_decimals === undefined) token_decimals = token_type === 'native' ? nativeDecimals(chain_id) : (lookupTrustedDecimals(chain_id, token_address) ?? 6);
+    const known = token_type === 'native' ? nativeDecimals(chain_id) : lookupTrustedDecimals(chain_id, token_address);
+    if (known !== null && token_decimals !== undefined && token_decimals !== known) {
+      throw new Error(`token_decimals ${token_decimals} was passed but ${token_type === 'native' ? `the coin of chain ${chain_id}` : token_address} has ${known} decimals; refusing to scale the price by the wrong factor. Nothing was created.`); // (1.14.42)
+    }
+    if (token_decimals === undefined) token_decimals = known ?? 6;
     const rawAmount = parseUnits(amount, token_decimals);
 
     const data = await api('/x402/paywalls', 'POST', {
@@ -4513,7 +4651,7 @@ tool(
     name: z.string().optional().describe('New paywall name'),
     description: z.string().optional().describe('New description'),
     amount: AmountSchema.optional().describe('New price in human-readable format (e.g. "0.05")'),
-    token_decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Read from the paywall itself when omitted'),
+    token_decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Read from the paywall itself; a value passed here must agree with it'),
     resource_url: z.string().url().optional().describe('New resource URL'),
     resource_mime: z.string().optional().describe('New MIME type'),
     is_active: z.boolean().optional().describe('Enable (true) or disable (false) the paywall'),
@@ -4528,13 +4666,27 @@ tool(
 
     // Convert human-readable amount to raw if provided
     if (amount !== undefined) {
-      let decimals = token_decimals;
-      if (decimals === undefined) {
-        const existing = (await api(`/x402/paywalls/${paywall_id}`)) as { token_decimals?: number | string };
-        const d = Number(existing?.token_decimals);
-        if (!Number.isInteger(d) || d < 0 || d > 36) throw new Error('Could not read the paywall decimals; pass token_decimals with the new amount.');
-        decimals = d;
+      // The paywall's own figure scales the price, and a caller's only
+      // confirms it, as everywhere else an amount is scaled (1.14.42; the
+      // caller's was taken as given, and 18 for a USDC paywall set a price a
+      // trillion times the one written). It is used where the record has none.
+      const existing = (await api(`/x402/paywalls/${paywall_id}`)) as { token_decimals?: number | string | null; token_type?: unknown; token_address?: unknown; chain_id?: unknown };
+      const stored = String(existing?.token_decimals ?? '').trim();
+      const d = /^\d{1,2}$/.test(stored) ? Number(stored) : NaN;
+      const known = d >= 0 && d <= 36;
+      // A record made with the wrong figure would scale every new price wrong,
+      // so the figure of a coin or token we know is asked as well.
+      const chain = Number(existing?.chain_id);
+      const trusted = !Number.isInteger(chain) || chain <= 0 ? null
+        : existing.token_type === 'native' ? nativeDecimals(chain)
+        : typeof existing.token_address === 'string' && existing.token_address ? lookupTrustedDecimals(chain, existing.token_address) : null;
+      if (known && trusted !== null && trusted !== d) throw new Error(`paywall ${paywall_id} is recorded with ${d} decimals, but what it is priced in has ${trusted}; a new price would be scaled by the wrong factor. Create the paywall again with create_paywall. Nothing was changed.`);
+      const own = known ? d : trusted;
+      if (own === null && token_decimals === undefined) throw new Error('Could not read the paywall decimals; pass token_decimals with the new amount.');
+      if (own !== null && token_decimals !== undefined && token_decimals !== own) {
+        throw new Error(`token_decimals ${token_decimals} was passed but paywall ${paywall_id} is priced in a token with ${own} decimals; refusing to scale the amount by the wrong factor. Nothing was changed.`);
       }
+      const decimals = own ?? token_decimals!;
       body.amount = parseUnits(amount, decimals);
     }
 
@@ -4672,9 +4824,9 @@ tool(
       trustedDecimals = tokenAddress ? await resolveTrustedDecimals(chainId, tokenAddress) : nativeDecimals(chainId);
       if (typeof option.requiredDecimals === 'number') assertDeclaredDecimals(option.requiredDecimals, trustedDecimals);
       amount = formatUnits(rawAmount, trustedDecimals);
-    } catch (e) { refusals.push((e as Error).message); }
+    } catch (e) { refusals.push(boundedError(e).message); } // a result gets the scrubbing a thrown error gets (1.14.42)
     const tokenLabel = assetLabel(chainId, tokenAddress);
-    try { assertPayTo(chainId, option.payTo); } catch (e) { refusals.push((e as Error).message); }
+    try { assertPayTo(chainId, option.payTo); assertChecksums(chainId, option, Boolean(tokenAddress) && isLegacyAgentWalletAccept(option) && legacyReceiptAllowed(servedFrom, API_BASE, process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS)); } catch (e) { refusals.push(boundedError(e).message); }
     const assetPolicy = autopayAssetAllowed(chainId, tokenAddress);
     if (!assetPolicy.allowed) refusals.push(assetPolicy.reason as string);
     // pay_x402 refuses an "exact" requirement in a token with no EIP-3009
@@ -4694,6 +4846,12 @@ tool(
     const quoteEchoBytes = Buffer.byteLength(JSON.stringify({ accepted: option, resource: info.resource, extensions: info.extensions }));
     if (quoteEchoBytes > MAX_PAYMENT_ECHO_BYTES) {
       refusals.push(`The endpoint's payment requirement is ${quoteEchoBytes} bytes once echoed into the payment header; pay_x402 signs nothing above ${MAX_PAYMENT_ECHO_BYTES} bytes.`);
+    }
+    // An "exact" payment is signed under the token's own EIP-712 domain, and
+    // pay_x402 refuses an offer that declares another one, or a token whose
+    // domain cannot be read. The quote answered would_pay for it (until 1.14.42).
+    if (option.scheme !== 'upto' && quoteWillSign && refusals.length === 0) {
+      try { await resolveTokenDomain(chainId, tokenAddress, option.extra); } catch (e) { refusals.push(boundedError(e).message); }
     }
     if (trustedDecimals !== null && refusals.length === 0) {
       let localCap: string | null = null;
@@ -4758,7 +4916,7 @@ tool(
             const rv = spendVerdict(line);
             if (!rv.ok) refusals.push(rv.reason);
           }
-        } catch (e) { refusals.push((e as Error).message); }
+        } catch (e) { refusals.push(boundedError(e).message); }
       }
     }
     return jsonResponse({
@@ -4884,7 +5042,13 @@ tool(
   async ({ wallet_id, to, value, data, chain_id }) => {
     if (isSolanaChain(chain_id)) throw new Error('simulate_transaction is EVM-only.');
     const valueRaw = parseUnits(value, 18);
-    const d = await describeSend({ to, value: valueRaw, data: data || '', chain_id }, chain_id);
+    let d: DescribedSend;
+    try {
+      d = await describeSend({ to, value: valueRaw, data: data || '', chain_id }, chain_id);
+    } catch (e) {
+      // A call refused while it is read is a "no" like any other, so the dry run answers it as one (1.14.42).
+      return jsonResponse({ ok: false, policy: boundedError(e).message, signed: false, broadcast: false, mode: isLocalMode() ? 'local' : 'hosted' });
+    }
     // The same gate the send path runs, with nothing recorded.
     let policy: { ok: true } | { ok: false; reason: string } = (() => {
       try {
@@ -4894,7 +5058,7 @@ tool(
           if (!v.ok) return v;
         }
         return { ok: true as const };
-      } catch (e) { return { ok: false as const, reason: (e as Error).message }; }
+      } catch (e) { return { ok: false as const, reason: boundedError(e).message }; }
     })();
     // A hosted send asks this after the policy, so the dry run does too (1.14.40).
     if (policy.ok && !anyLocalMode()) {

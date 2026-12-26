@@ -8,7 +8,7 @@
  * and permit2ApproveCalldata. Reference: coinbase/x402 mechanisms/evm/upto.
  */
 import { randomBytes } from 'node:crypto';
-import type { X402Requirement } from './x402-eip3009.js';
+import { lowerIfAllCaps, type X402Requirement } from './x402-eip3009.js';
 import { maxAuthWindowSeconds } from './x402-payment.js';
 
 export const PERMIT2_ADDRESS = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as const;
@@ -51,9 +51,10 @@ export function createPermit2Nonce(): string {
   return BigInt('0x' + randomBytes(32).toString('hex')).toString();
 }
 
+/** The facilitator as it is signed for: capitals throughout are lowered, as they are for payTo (1.14.42). The answer to the endpoint repeats it as it was offered. */
 export function facilitatorAddressOf(req: X402Requirement): `0x${string}` | null {
   const f = req.extra?.facilitatorAddress;
-  return typeof f === 'string' && /^0x[0-9a-fA-F]{40}$/.test(f) ? (f as `0x${string}`) : null;
+  return typeof f === 'string' && /^0x[0-9a-fA-F]{40}$/.test(f) ? (lowerIfAllCaps(f) as `0x${string}`) : null;
 }
 
 /** True when this upto option carries everything the client needs to sign it. */

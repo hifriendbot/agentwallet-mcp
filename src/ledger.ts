@@ -20,6 +20,7 @@ import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSyn
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { printableText, printableJson } from './text.js';
 import { warnIfReadableByOthers } from './keyfile.js';
+import { nativeCoinToken } from './wrapped-native.js';
 import { DAY_MS, MONTH_MS, type Spent, units, rawToUnits, human, canonicalHost, hostMatches } from './policy.js';
 
 /**
@@ -363,7 +364,14 @@ export class Ledger {
     return this.sum(nowMs, e => (pattern === undefined || (e.host !== null && hostMatches(pattern, e.host))) && e.usd !== null ? units(e.usd!) : 0n);
   }
   private sumNative(chainId: number, nowMs: number): Spent {
-    return this.sum(nowMs, e => e.chain_id === chainId && e.asset === '' ? rawToUnits(e.raw, nativeDecimalsOf(chainId)) : 0n);
+    return this.sum(nowMs, e => {
+      if (e.chain_id !== chainId) return 0n;
+      if (e.asset === '') return rawToUnits(e.raw, nativeDecimalsOf(chainId));
+      // The coin moved through its own token contract is the same coin (1.14.42).
+      // An unlimited approval, granted where no policy stood, is no amount and is left out, as the dollar sum leaves it out.
+      const coin = nativeCoinToken(chainId, e.asset);
+      return coin && !(e.method === 'approval' && BigInt(e.raw) >= 1n << 128n) ? rawToUnits(e.raw, coin.decimals) : 0n;
+    });
   }
   private sum(nowMs: number, f: (e: SpendEntry) => bigint): Spent {
     const out: Spent = { daily: 0n, monthly: 0n, total: 0n };
@@ -386,7 +394,13 @@ export class Ledger {
 
   private evaluate(input: ReserveInput, limits: Limits, nowMs: number): { ok: true } | { ok: false; reason: string } {
     if (this.integrity) return { ok: false, reason: `The ledger at ${this.path} is not intact (${this.integrity}); every spend is refused until the operator has looked at it.` };
-    const amount18 = rawToUnits(input.raw, input.decimals);
+    // On a few chains the coin also moves through a token contract (Celo is
+    // one): a transfer there takes the native balance with a value of 0, so
+    // it is a spend of the coin and native_budget counts it. Until 1.14.42 it
+    // was an unpriced token, which nothing counted where unpriced spends pass.
+    const coinToken = nativeCoinToken(input.chainId, input.asset);
+    const isCoin = input.asset === '' || coinToken !== undefined;
+    const amount18 = rawToUnits(input.raw, coinToken ? coinToken.decimals : input.decimals);
     // The hourly count of one method (the internal auto-pay). reserve() runs
     // this under the lock, after a fresh read, in the same step that writes
     // the line, so two processes sharing the file cannot both take the last
@@ -405,7 +419,7 @@ export class Ledger {
     // to the recipient's token account, not to the host, so no host ceiling
     // is asked about it; native_budget counts it, as before.
     const hostRules = input.host && input.method !== 'rent' ? (limits.hosts ?? []) : [];
-    if (input.asset === '' && hostRules.length && limits.unpriced === 'refuse') {
+    if (isCoin && hostRules.length && limits.unpriced === 'refuse') {
       // A per_host ceiling is in dollars and the host names the asset it is
       // paid in. Until 1.14.17 a chain with a native_budget entry skipped
       // this refusal, so a host under a ceiling of 0.25 a payment and 2 a day
@@ -415,7 +429,7 @@ export class Ledger {
       // the coin; it cannot stand in for a ceiling in dollars on one host.
       return { ok: false, reason: `policy: ${input.assetLabel} on chain ${input.chainId} is the chain's own coin, which the dollar ceiling per_host["${hostRules[0].pattern}"] cannot price; refused (set unpriced_spends to "allow" in the policy to let hosts with a ceiling be paid in assets the ceiling cannot price; native_budget.${input.chainId} still counts the coin). Nothing was signed.` };
     }
-    if (input.asset === '') {
+    if (isCoin) {
       // The chain's own coin is counted by native_budget alone; the dollar
       // budget has no price for it. Until 1.14.10 a chain with no
       // native_budget entry fell through here with nothing checked, so a

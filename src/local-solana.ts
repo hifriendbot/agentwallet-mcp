@@ -26,6 +26,7 @@ import {
 import bs58 from 'bs58';
 import { lookupTrustedDecimals } from './x402-payment.js';
 import { openKeyfile } from './keyfile.js';
+import { scrubRpcSecrets } from './rpc-secrets.js';
 import { markMaybeLive, isMaybeLive, connectionNeverMade } from './maybe-live.js';
 import { assertToolCallLive } from './cancel.js';
 
@@ -297,12 +298,13 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
     // restored the budget for a transfer that was live (reported privately
     // 2026-11-28). The EVM signer has marked this step since 1.14.3.
     if (classifyBroadcastFailure(e) !== 'unknown') throw e;
-    const why = (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
-    throw markMaybeLive(new Error(`Transaction ${local} was signed and handed to the node, which did not answer for it (${why}). It MAY be live: check the signature on an explorer before retrying, since a retry is a second transfer.`), local);
+    const said = e instanceof SendTransactionError ? e.transactionError?.message || e.message : e instanceof Error ? e.message : String(e); // the first line of a SendTransactionError is only "Simulation failed."
+    const why = scrubRpcSecrets(said).split('\n')[0].slice(0, 200); // scrubbed before the cut (1.14.42)
+    throw markMaybeLive(new Error(`Transaction ${local} was signed and handed to the node, whose answer does not prove it was refused (${why}). It MAY be live: check the signature on an explorer before retrying, since a retry is a second transfer.`), local);
   }
   // Marked, not worded: the ledger keeps the spend counted because of the marker, never because of the text (1.14.3).
   const after = (what: string) => markMaybeLive(new Error(`Transaction ${local} was BROADCAST but ${what}. Check it on an explorer before retrying: a retry is a second transfer.`), local);
-  if (reported !== local) throw after(`the RPC answered with a different signature (${String(reported).slice(0, 90)}), so the node cannot be trusted about its fate`);
+  if (reported !== local) throw after(`the RPC answered with a different signature (${scrubRpcSecrets(String(reported)).slice(0, 90)}), so the node cannot be trusted about its fate`);
   const confirm = conn.confirmTransaction({ signature: local, blockhash, lastValidBlockHeight }, 'confirmed');
   const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(after(`was not confirmed within ${CONFIRM_TIMEOUT_MS / 1000} s`)), CONFIRM_TIMEOUT_MS).unref());
   let result: Awaited<typeof confirm>;
@@ -326,14 +328,24 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
  *   is released, as a custodian's 4xx releases one in hosted mode.
  * - 'never-sent': the connection was never made.
  * - 'unknown': everything else, a 5xx, a timeout, a reset, an answer that
- *   does not parse. The node had the bytes and may have forwarded them.
+ *   does not parse. The node had the bytes and may have forwarded them. So
+ *   is the one JSON-RPC error that says the opposite of a refusal: "already
+ *   been processed" means the cluster has seen this very transaction, which
+ *   a provider that passes the bytes on twice answers for its own first
+ *   attempt. Until 1.14.42 it was read as a refusal and the spend was voided.
  */
 export function classifyBroadcastFailure(e: unknown): 'refused' | 'never-sent' | 'unknown' {
-  if (e instanceof SendTransactionError) return 'refused';
+  if (e instanceof SendTransactionError) return alreadyProcessed(e) ? 'unknown' : 'refused';
   if (connectionNeverMade(e)) return 'never-sent';
   // web3.js reports a non-2xx as "<status> <statusText>: <body>".
   if (e instanceof Error && /^4\d\d[ :]/.test(e.message)) return 'refused';
   return 'unknown';
+}
+
+/** Does the node's answer say it has seen this transaction before, in its words or as the error value it returns? */
+function alreadyProcessed(e: SendTransactionError): boolean {
+  const said = [e.message, e.transactionError?.message, ...(Array.isArray(e.logs) ? e.logs : [])].join('\n');
+  return /already (been )?processed|AlreadyProcessed/i.test(said);
 }
 
 /* ── Reads ───────────────────────────────────────────────────────── */

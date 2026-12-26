@@ -39,7 +39,9 @@ import {
 import { privateKeyToAccount } from 'viem/accounts';
 import { nonceManager } from 'viem/nonce';
 import { lookupTrustedDecimals, maxAuthWindowSeconds } from './x402-payment.js';
-import { wrappedNativeAddress } from './wrapped-native.js';
+import { wrappedNativeAddress, nativeCoinToken, NATIVE_COIN_TOKENS } from './wrapped-native.js';
+import { aggregatedCalls, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
+import { scrubRpcSecrets } from './rpc-secrets.js';
 import { typedDataFor, type Eip3009Authorization } from './x402-eip3009.js';
 import { uptoTypedData, type UptoPermit2Authorization } from './x402-permit2.js';
 import { openKeyfile } from './keyfile.js';
@@ -270,6 +272,67 @@ function assertWithinNativeCap(valueWei: bigint) {
       `Do not edit the environment or config to raise it.`
     );
   }
+}
+
+/**
+ * The native cap for a chain whose coin also moves through a token contract
+ * (1.14.42; see NATIVE_COIN_TOKENS). A transfer or an approval there spends
+ * the coin with a transaction value of 0, which is all assertWithinNativeCap
+ * sees. A short amount word is refused, as the token cap refuses one. An
+ * increase of an allowance is judged by the amount it adds. A multicall is
+ * read call by call. receiveWithAuthorization counts only inside an
+ * aggregator (`relayed`): sent by the wallet itself it pays the wallet.
+ */
+function assertCoinTokenWithinNativeCap(chainId: number, to: string, data: Hex, relayed = false, depth = 0): void {
+  if (!NATIVE_COIN_TOKENS[chainId] || !(process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim()) return;
+  for (const c of signedCallsIn(to, data)) assertCoinTokenWithinNativeCap(chainId, c.to, c.data as Hex, true);
+  const selector = data.slice(2, 10).toLowerCase();
+  if (CAP_MULTICALL_SHAPES[selector]) {
+    if (depth > 0) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
+    const calls = multicallList(to, data);
+    if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
+    for (const c of calls) assertCoinTokenWithinNativeCap(chainId, to, c as Hex, relayed, depth + 1);
+    return;
+  }
+  const layout: CapLayout | undefined = CAP_LAYOUTS[selector] ?? (ERC3009_SELECTORS.has(selector) && (relayed || !ERC3009_RECEIVE_SELECTORS.has(selector)) ? { amountIndex: 2, what: 'ERC-3009 transfer' } : undefined);
+  if (!layout || layout.amountIndex < 0 || layout.wrappedNativeOnly) return;
+  // Permit2 approve and Aave withdraw name their token in the calldata.
+  const coin = nativeCoinToken(chainId, layout.tokenIndex === undefined ? to : '0x' + data.slice(10 + layout.tokenIndex * 64 + 24, 10 + (layout.tokenIndex + 1) * 64));
+  if (!coin) return;
+  const word = data.slice(10 + layout.amountIndex * 64, 10 + (layout.amountIndex + 1) * 64);
+  if (word.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (amount word has ${word.length / 2} bytes, expected 32).`);
+  assertWithinNativeCap(BigInt('0x' + word) * 10n ** BigInt(18 - coin.decimals));
+}
+
+/** The calls a multicall wraps; throws when they cannot be decoded. */
+function multicallList(to: string, data: string): readonly string[] {
+  try {
+    const decoded = decodeAbiParameters(CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()], ('0x' + data.slice(10)) as Hex) as readonly unknown[];
+    return decoded[decoded.length - 1] as readonly string[];
+  } catch {
+    throw new Error(`Blocked by local guard: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than let through unread.`);
+  }
+}
+
+/**
+ * What an aggregator call wraps that carries the wallet's own signature. An
+ * aggregator makes its own calls, each to a target of its own, so what it
+ * wraps can only pull what an approval allows, with one exception: a permit
+ * or a signed transfer takes effect whoever relays it. A batch inside the
+ * batch is read one level down and a deeper one is refused (1.14.42). Empty
+ * for calldata that is not an aggregator call.
+ */
+function signedCallsIn(to: string, data: string, depth = 0): Array<{ to: string; data: string; of: number }> {
+  let calls: Array<{ to: string; data: string }> | null = aggregatedCalls(data);
+  if (depth > 0 && CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()]) calls = multicallList(to, data).map((c) => ({ to, data: c }));
+  if (!calls) return [];
+  if (depth > 1) throw new Error(`Blocked by local guard: an aggregate call wraps a batch that wraps another; refused rather than read to any depth.`);
+  if (calls.length > AGGREGATE_MAX_CALLS) throw new Error(`Blocked by local guard: the aggregate call sent to ${to} wraps ${calls.length} calls, more than the ${AGGREGATE_MAX_CALLS} this guard will read; refused.`);
+  const count = calls.length;
+  return calls.flatMap((c) => {
+    const s = c.data.slice(2, 10).toLowerCase();
+    return SIGNED_GRANT_SELECTORS.has(s) || SIGNED_TRANSFER_SELECTORS.has(s) ? [{ ...c, of: count }] : signedCallsIn(c.to, c.data, depth + 1);
+  });
 }
 
 /* ── Read operations ─────────────────────────────────────────────── */
@@ -592,12 +655,12 @@ function holdAllowance(key: string, total: bigint, owner: AllowanceHoldOwner): v
   allowanceHolds.set(key, [...(allowanceHolds.get(key) ?? []), { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner }]);
 }
 /* The approvals in CAP_LAYOUTS, as opposed to the movers and withdrawals. */
-const CAP_APPROVAL_SELECTORS = new Set(['095ea7b3', '39509351', 'd73dd623', 'cae9ca51', '3177029f', 'd505accf', '87517c45']);
+const CAP_APPROVAL_SELECTORS = new Set(['095ea7b3', '39509351', 'd73dd623', 'cae9ca51', '3177029f', 'd505accf', '9fd5a6cf', '87517c45', '02c205f0', 'ee3e210b', 'f3995c67', 'c2e3140a']);
 /* Calls that set the wallet's allowance to a spender outright, with the word
    that names the spender: approve and both ERC-1363 approveAndCall shapes at
    word 0, EIP-2612 permit at word 1 (its word 0 is the owner, and only a
    permit for this wallet's own allowance is held). */
-const ABSOLUTE_APPROVAL_SPENDER_WORD: Record<string, number> = { '095ea7b3': 0, cae9ca51: 0, '3177029f': 0, d505accf: 1 };
+const ABSOLUTE_APPROVAL_SPENDER_WORD: Record<string, number> = { '095ea7b3': 0, cae9ca51: 0, '3177029f': 0, d505accf: 1, '9fd5a6cf': 1 };
 
 /**
  * Calls the token cap knows how to price: which calldata word holds the
@@ -616,6 +679,12 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
   // 2026-12-01, 1.14.19). An amount of uint256.max means "the whole position"
   // and so is above every cap.
   '69328dec': { amountIndex: 1, tokenIndex: 0, what: 'Aave withdrawal', anyTarget: true }, // withdraw(address,uint256,address)
+  // Calls that bring the wallet's permit with them, so no approval stands
+  // behind them either: the amount is what the contract called may pull (1.14.42).
+  '02c205f0': { amountIndex: 1, tokenIndex: 0, what: 'approval (Aave supplyWithPermit)', anyTarget: true }, // supplyWithPermit(address,uint256,address,uint16,uint256,uint8,bytes32,bytes32)
+  ee3e210b: { amountIndex: 1, tokenIndex: 0, what: 'approval (Aave repayWithPermit)', anyTarget: true },    // repayWithPermit(address,uint256,uint256,address,uint256,uint8,bytes32,bytes32)
+  f3995c67: { amountIndex: 1, tokenIndex: 0, what: 'approval (Uniswap selfPermit)', anyTarget: true },      // selfPermit(address,uint256,uint256,uint8,bytes32,bytes32)
+  c2e3140a: { amountIndex: 1, tokenIndex: 0, what: 'approval (Uniswap selfPermitIfNecessary)', anyTarget: true },
   a9059cbb: { amountIndex: 1, what: 'token transfer' },                        // transfer(address,uint256)
   '23b872dd': { amountIndex: 2, what: 'token transfer' },                      // transferFrom(address,address,uint256)
   '095ea7b3': { amountIndex: 1, what: 'approval' },                            // approve(address,uint256)
@@ -634,6 +703,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
   // permit (0x8fcbaf0c, a bool grant) and Permit2.permit stay unpriced here
   // and are refused by the rule below, as every unpriced call to a token or to
   // Permit2 is; the spend policy classifies both.
+  '9fd5a6cf': { amountIndex: 2, what: 'approval (EIP-2612 permit)' },         // permit(address,address,uint256,uint256,bytes)
   d505accf: { amountIndex: 2, what: 'approval (EIP-2612 permit)' },           // permit(address,address,uint256,uint256,uint8,bytes32,bytes32)
   // Sibling shapes priced by the spend policy since 1.14.10 (reported
   // privately 2026-11-02): the same amount word, the same treatment, so the
@@ -671,6 +741,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * contract; the same selectors on any other token stay refused.
  */
 async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: AllowanceHoldOwner, batchTotals?: Map<string, bigint>) {
+  assertCoinTokenWithinNativeCap(chainId, to, data); // the native cap binds the coin's own token contract whether or not a token cap is set (1.14.42)
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
   if (!cap) return;
   if (!/^\d+(\.\d+)?$/.test(cap)) {
@@ -688,13 +759,7 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
   const batchShape = CAP_MULTICALL_SHAPES[selector];
   if (batchShape) {
     if (depth > 0) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
-    let calls: readonly string[];
-    try {
-      const decoded = decodeAbiParameters(batchShape, ('0x' + hex.slice(8)) as Hex) as readonly unknown[];
-      calls = decoded[decoded.length - 1] as readonly string[];
-    } catch {
-      throw new Error(`Blocked by local guard: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than let through unread.`);
-    }
+    const calls = multicallList(to, data);
     if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
     // The cap is per transaction, and a batch is one transaction. Each wrapped
     // call used to be compared with the cap on its own, so 64 cap-sized
@@ -709,6 +774,14 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       } catch (e) {
         throw new Error(`${(e as Error).message} (This call is one of ${calls.length} wrapped in a multicall sent to ${to}.)`);
       }
+    }
+  }
+  // The signed calls an aggregator call wraps are judged as the same calls sent alone (1.14.42).
+  for (const c of signedCallsIn(to, data)) {
+    try {
+      await assertWithinTokenCap(chainId, c.to as Address, c.data as Hex, 0n, depth + 1, hold);
+    } catch (e) {
+      throw new Error(`${(e as Error).message} (This call is one of ${c.of} wrapped in an aggregate call sent to ${to}.)`);
     }
   }
   const isPermit2 = to.toLowerCase() === PERMIT2 || to.toLowerCase() === permit2AddressFor(chainId);
@@ -922,6 +995,9 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         }
       };
     }
+  } else if (hold && amount > 0n && (selector === 'f3995c67' || selector === 'c2e3140a')) {
+    // selfPermit: the spender is the contract called (1.14.42).
+    holdAllowance(`${chainId}:${token.toLowerCase()}:${to.toLowerCase()}`, amount, hold);
   } else if (hold && amount > 0n && ABSOLUTE_APPROVAL_SPENDER_WORD[selector] !== undefined) {
     // approve sets the allowance outright, and the wallet's transactions are
     // mined in the order they were sent, so the amount of an approve on its
@@ -1079,13 +1155,12 @@ export async function localPaymentCapRefusal(chainId: number, token: string, pay
   try {
     if (!/^\d+$/.test(raw)) return null; // refused by name elsewhere in the quote
     if (!token) { assertWithinNativeCap(BigInt(raw)); return null; }
-    if (!(process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim()) return null;
     if (!/^0x[a-fA-F0-9]{40}$/.test(token) || !/^0x[a-fA-F0-9]{40}$/.test(payTo)) return null;
     const calldata = ('0xa9059cbb' + payTo.slice(2).toLowerCase().padStart(64, '0') + BigInt(raw).toString(16).padStart(64, '0')) as Hex;
     await assertWithinTokenCap(chainId, token as Address, calldata);
     return null;
   } catch (e) {
-    return printableLine(String((e as Error).message).split('\n')[0]).slice(0, 500);
+    return printableLine(scrubRpcSecrets(String((e as Error).message)).split('\n')[0]).slice(0, 500); // scrubbed before the cut (1.14.42)
   }
 }
 
@@ -1188,7 +1263,7 @@ async function localSendGuarded(
     rollup = await rollupFees(chainId, pub, { to, value: valueWei, data, gas, maxFeePerGas, maxPriorityFeePerGas, gasPrice });
   } catch (e) {
     throw new Error(
-      `Blocked by local guard: chain ${chainId} charges an L1 data fee on top of gas, and its fee oracle could not be read (${String((e as Error).message).split('\n')[0].slice(0, 200)}), ` +
+      `Blocked by local guard: chain ${chainId} charges an L1 data fee on top of gas, and its fee oracle could not be read (${scrubRpcSecrets(String((e as Error).message)).split('\n')[0].slice(0, 200)}), ` +
       `so the whole fee cannot be held to AGENTWALLET_MAX_FEE_NATIVE. Nothing was signed.`
     );
   }
@@ -1251,7 +1326,7 @@ async function localSendGuarded(
     throw markMaybeLive(new Error(`Broadcast of transaction ${localHash} (nonce ${nonce}) failed: ${(e as Error).message.split('\n')[0]}. The transaction is signed and MAY be live if the node forwarded it before answering; check the hash on an explorer before retrying.`), localHash);
   }
   if (reported.toLowerCase() !== localHash.toLowerCase()) {
-    throw markMaybeLive(new Error(`Transaction ${localHash} (nonce ${nonce}) was BROADCAST, but the node answered with a different hash (${String(reported).slice(0, 80)}), so it cannot be trusted about its fate. Verify ${localHash} on an explorer before retrying.`), localHash);
+    throw markMaybeLive(new Error(`Transaction ${localHash} (nonce ${nonce}) was BROADCAST, but the node answered with a different hash (${scrubRpcSecrets(String(reported)).slice(0, 80)}), so it cannot be trusted about its fate. Verify ${localHash} on an explorer before retrying.`), localHash);
   }
 
   return {
@@ -1278,7 +1353,7 @@ async function localSendGuarded(
  */
 export async function localSimulate(chainId: number, to: Address, valueWei: bigint, data?: Hex): Promise<Record<string, unknown>> {
   const guards: Record<string, string> = {};
-  const refuse = (stage: string, e: unknown) => ({ ok: false, stage, refusal: printableLine((e as Error).message.split('\n')[0]).slice(0, 500), guards, chain_id: chainId, to, value: valueWei.toString(), signed: false, broadcast: false });
+  const refuse = (stage: string, e: unknown) => ({ ok: false, stage, refusal: printableLine(scrubRpcSecrets((e as Error).message).split('\n')[0]).slice(0, 500), guards, chain_id: chainId, to, value: valueWei.toString(), signed: false, broadcast: false });
   const selfCall = selfCallRefusal(to, data);
   if (selfCall) return refuse('self_call', new Error(selfCall));
   try { assertWithinNativeCap(valueWei); guards.native_cap = 'ok'; } catch (e) { return refuse('native_cap', e); }

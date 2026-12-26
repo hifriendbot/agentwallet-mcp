@@ -19,3 +19,32 @@ export const WRAPPED_NATIVE: Record<number, { address: string; symbol: string }>
 export function wrappedNativeAddress(chainId: number): string | undefined {
   return WRAPPED_NATIVE[chainId]?.address.toLowerCase();
 }
+
+/**
+ * Chains whose own coin also moves through a token contract (1.14.42).
+ * balanceOf() there is the native balance and transfer() takes it, with a
+ * transaction value of 0, so such a transfer is a spend of the coin and not
+ * of a separate token. This is not a wrapped coin: nothing is deposited
+ * first. Celo, its Sepolia testnet, Metis, Stable and the Arc testnet were
+ * read on chain (balanceOf equal to the native balance, transfer callable);
+ * the Moonbeam family documents the same contract as a precompile. Polygon's
+ * 0x...1010 is left out, since it moves only what is sent along as value, and
+ * so is Mantle's, whose transfer is disabled. `decimals` is the token's own
+ * figure: two of them show an 18-decimal coin at 6.
+ */
+export const NATIVE_COIN_TOKENS: Record<number, { address: string; decimals: number }> = {
+  42220:    { address: '0x471EcE3750Da237f93B8E339c536989b8978a438', decimals: 18 }, // Celo
+  11142220: { address: '0x471EcE3750Da237f93B8E339c536989b8978a438', decimals: 18 }, // Celo Sepolia
+  1088:     { address: '0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000', decimals: 18 }, // Metis Andromeda
+  1284:     { address: '0x0000000000000000000000000000000000000802', decimals: 18 }, // Moonbeam
+  1285:     { address: '0x0000000000000000000000000000000000000802', decimals: 18 }, // Moonriver
+  1287:     { address: '0x0000000000000000000000000000000000000802', decimals: 18 }, // Moonbase Alpha
+  988:      { address: '0x779Ded0c9e1022225f8E0630b35a9b54bE713736', decimals: 6 },  // Stable
+  5042002:  { address: '0x3600000000000000000000000000000000000000', decimals: 6 },  // Arc testnet
+};
+
+/** The entry above when `token` is the contract the chain's own coin moves through, else undefined. */
+export function nativeCoinToken(chainId: number, token: string): { address: string; decimals: number } | undefined {
+  const hit = NATIVE_COIN_TOKENS[chainId];
+  return hit && String(token).toLowerCase() === hit.address.toLowerCase() ? hit : undefined;
+}
