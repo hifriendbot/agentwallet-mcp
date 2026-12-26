@@ -57,6 +57,9 @@ export const NATIVE_COIN_TOKENS: Record<number, { address: string; decimals: num
   9005:     { address: '0xD4949664cD82660AaE99bEdc034a0deA8A0bd517', decimals: 18 }, // Lithosphere
 };
 
+/** Is this a chain whose coin is known to move through a token contract? */
+export const coinHasToken = (chainId: number): boolean => Object.hasOwn(NATIVE_COIN_TOKENS, chainId);
+
 /** The entry above when `token` is the contract the chain's own coin moves through, else undefined. */
 export function nativeCoinToken(chainId: number, token: string): { address: string; decimals: number } | undefined {
   const hit = NATIVE_COIN_TOKENS[chainId];

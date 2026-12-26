@@ -62,7 +62,7 @@ import {
   resolveRpcUrl,
 } from './local-wallet.js';
 import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain } from './local-wallet.js';
-import { WRAPPED_NATIVE, wrappedNativeAddress } from './wrapped-native.js';
+import { WRAPPED_NATIVE, wrappedNativeAddress, coinHasToken } from './wrapped-native.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
 import { aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
 import {
@@ -956,7 +956,10 @@ const SIGNED_FOR_TARGET: Record<string, string> = {
  * as well, so the operator has to have named it, in contracts.allow or
  * assets.allow: for an ERC-3009 transfer always, as before 1.14.42 priced
  * the shape, and for a permit when the policy denies a contract on the chain,
- * since that is what the permit could be passed on to.
+ * since that is what the permit could be passed on to. The same goes for a
+ * permit on a chain whose coin moves through a token contract while
+ * native_budget covers that chain: recorded under the forwarder, a permit of
+ * the coin was not counted there (until 1.14.45).
  */
 async function assertSignedCallMeetsItsToken(selector: string, to: string, chainId: number): Promise<void> {
   const what = Object.hasOwn(SIGNED_FOR_TARGET, selector) ? SIGNED_FOR_TARGET[selector] : undefined;
@@ -967,7 +970,8 @@ async function assertSignedCallMeetsItsToken(selector: string, to: string, chain
     }
   }
   const p = POL();
-  const mustBeNamed = ERC3009_SELECTORS.has(selector) || (p.contracts?.deny ?? []).some((e) => { const i = e.indexOf(':'); return i < 0 ? /^0x/i.test(e) : Number(e.slice(0, i)) === chainId; }); // a bare Solana mint denies nothing here
+  const coinBudgeted = selector !== '7ac2ff7b' && coinHasToken(chainId) && Boolean(p.native_budget?.[String(chainId)]);
+  const mustBeNamed = ERC3009_SELECTORS.has(selector) || coinBudgeted || (p.contracts?.deny ?? []).some((e) => { const i = e.indexOf(':'); return i < 0 ? /^0x/i.test(e) : Number(e.slice(0, i)) === chainId; }); // a bare Solana mint denies nothing here
   if (mustBeNamed && !(p.assets?.allow && assetAllowed(p, chainId, to).ok) && !namedTokenCallAllowed(p, chainId, to, what).ok) {
     throw new Error(`policy: ${what} (selector 0x${selector}) is sent to ${to} on chain ${chainId}, a contract this server does not know as a token and the operator has not listed in contracts.allow. It could pass the signature on to another token, so the call is refused rather than recorded under ${to}. The operator can add "${chainId}:${to}" to contracts.allow, or set unknown_calls to "allow". Nothing was signed.`);
   }
@@ -2851,7 +2855,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.44',
+    version: '1.14.45',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()

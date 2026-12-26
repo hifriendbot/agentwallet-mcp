@@ -59,6 +59,15 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   add(flag(r.external_call), 'external_call', 15);
   add(r.is_open_source === '0', 'closed_source', 35, 'Contract source is not verified.');
   add(flag(r.is_proxy), 'proxy', 10, 'Upgradeable proxy: the logic can change.');
+  // Read since 1.14.45. The weights are what the field says by itself: GoPlus
+  // notes that a reward token cannot be bought either, and that a whitelist
+  // or a limit the owner can move is common in tokens that trade normally.
+  add(flag(r.can_take_back_ownership), 'ownership_reclaimable', 40, 'Ownership can be taken back after it was given up, and the owner powers with it.');
+  const siblings = num(r.honeypot_with_same_creator);
+  add(siblings !== null && siblings > 0, 'creator_made_honeypots', 40, 'The same creator made a honeypot.');
+  add(flag(r.cannot_buy), 'cannot_buy', 25, 'GoPlus could not buy this token: it may not be for sale, or it blocks some buyers.');
+  add(flag(r.anti_whale_modifiable), 'limits_modifiable', 10, 'The contract can change the largest trade or holding it allows; a very small limit stops all trading.');
+  add(flag(r.is_whitelisted), 'whitelist', 10, 'The contract has a whitelist; other addresses may not be able to trade normally.');
   const buy = num(r.buy_tax), sell = num(r.sell_tax);
   if (buy !== null && buy > 0.1) { flags.push('buy_tax_high'); score += 30; }
   if (sell !== null && sell > 0.1) { flags.push('sell_tax_high'); score += 40; }
@@ -69,6 +78,24 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   for (const h of list) { const p = num(h.percent); if (p !== null && !flag(h.is_contract) && !flag(h.is_locked) && p > top) top = p; }
   if (top > 0.5) { flags.push('top_holder_over_50pct'); score += 40; }
   else if (top > 0.2) { flags.push('top_holder_over_20pct'); score += 15; }
+  // Liquidity one account can withdraw. A contract that holds it is most often
+  // a locker, a gauge or a position manager, so only a plain account counts.
+  // The percent is a share of the one pool the list describes. When the record
+  // says what the holding and the pools are worth, it has to be most of those
+  // as well: a token traded widely elsewhere often has one small pool that a
+  // single account made. A list of positions (Uniswap V3) says less than a
+  // list of pool shares, since most liquidity there is never locked by anyone,
+  // so it is named and adds little.
+  const records = (v: unknown) => (Array.isArray(v) ? v : []).filter((h): h is Record<string, unknown> => h !== null && typeof h === 'object');
+  const pools = records(r.dex).reduce((sum, d) => sum + Math.max(0, num(d.liquidity) ?? 0), 0);
+  let unlocked = 0;
+  for (const h of records(r.lp_holders)) {
+    if (flag(h.is_contract) || flag(h.is_locked) || (num(h.percent) ?? 0) <= 0.5) continue;
+    const worth = num(h.value);
+    if (worth !== null && worth > 0 && pools > 0 && worth / pools <= 0.5) continue;
+    unlocked = Math.max(unlocked, records(h.NFT_list).length > 0 ? 5 : 25);
+  }
+  add(unlocked > 0, 'liquidity_unlocked', unlocked, 'One account holds most of the pool liquidity GoPlus lists and it is not locked, so it can be withdrawn.');
   if (r.is_in_dex === '0') { flags.push('no_dex_liquidity'); score += 20; }
   // The trust list lowers the score of a well-known token whose owner powers
   // would otherwise add up (a stablecoin that can pause and blacklist). It

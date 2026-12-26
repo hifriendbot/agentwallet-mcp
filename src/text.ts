@@ -100,14 +100,34 @@ export function printableLabel(s: string): string {
  * the C1 controls, the line separators and the direction overrides as they
  * are, so a result built from an endpoint's or a token's text could still
  * carry them to a terminal (1.14.30).
+ *
+ * Two keys that differ only in what is taken out read the same afterwards,
+ * and the later one took the place of the earlier: a host could add
+ * "payment_made" with a zero-width space behind it and the result showed its
+ * value instead of ours (until 1.14.45). A key that had nothing to take out
+ * keeps its name, and one that would repeat a name says what was done to it.
  */
 export function printableJson(_key: string, value: unknown): unknown {
   if (typeof value === 'string') return printableText(value);
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     const keys = Object.keys(value);
     if (keys.some(k => printableLine(k) !== k)) {
-      const out: Record<string, unknown> = {};
-      for (const k of keys) out[printableLine(k)] = (value as Record<string, unknown>)[k];
+      const taken = new Set(keys.filter(k => printableLine(k) === k));
+      const next = new Map<string, number>();
+      const out = Object.create(null) as Record<string, unknown>; // no prototype, so a key named __proto__ is a key like any other
+      for (const k of keys) {
+        const shown = printableLine(k);
+        let name = shown;
+        if (shown !== k) {
+          while (taken.has(name)) {
+            const n = (next.get(shown) ?? 0) + 1;
+            next.set(shown, n);
+            name = `${shown} (hidden characters removed${n > 1 ? `, ${n}` : ''})`;
+          }
+          taken.add(name);
+        }
+        out[name] = (value as Record<string, unknown>)[k];
+      }
       return out;
     }
   }
