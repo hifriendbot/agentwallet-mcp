@@ -11,9 +11,9 @@
  * state lives in ledger.ts and index.ts. Amounts are decimal strings compared
  * as integers at 18 places so "1.50" and "1.5" agree and nothing is a float.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
 import { canonicalizeHost } from './ssrf-guard.js';
@@ -163,6 +163,8 @@ export interface LoadedPolicy {
   /** sha256 of the file bytes, so an operator can pin the policy they reviewed. */
   hash: string | null;
   ledgerPath: string | null;
+  /** Something the operator should know about the ledger in use, printed at startup. */
+  ledgerNotice?: string;
 }
 
 /** An empty policy: nothing bounded beyond the environment caps. */
@@ -299,11 +301,11 @@ export function parsePolicy(text: string): Policy {
   return p;
 }
 
-/** Load the policy named by AGENTWALLET_POLICY (none set: EMPTY). The ledger path comes from AGENTWALLET_LEDGER, then the policy, then a default next to the policy when a budget needs one. */
+/** Load the policy named by AGENTWALLET_POLICY (none set: EMPTY). The ledger path comes from AGENTWALLET_LEDGER, then the policy, then a default next to the policy when a budget needs one. It is always absolute, so what is reported names one file (1.14.46). */
 export function loadPolicy(env: NodeJS.ProcessEnv = process.env): LoadedPolicy {
   const file = (env.AGENTWALLET_POLICY || '').trim();
   const ledgerEnv = (env.AGENTWALLET_LEDGER || '').trim();
-  if (!file) return { ...EMPTY, ledgerPath: ledgerEnv || null };
+  if (!file) return { ...EMPTY, ledgerPath: ledgerEnv ? resolve(ledgerEnv) : null };
   let text: string;
   try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`AGENTWALLET_POLICY: could not read ${file}: ${(e as Error).message}`); }
   const policy = parsePolicy(text);
@@ -312,10 +314,34 @@ export function loadPolicy(env: NodeJS.ProcessEnv = process.env): LoadedPolicy {
   // filename; a hand-rolled strip-after-last-slash left the filename itself as
   // the directory, so AGENTWALLET_POLICY=policy.json could not start (1.14.6).
   const dir = dirname(file);
-  let ledgerPath: string | null = ledgerEnv || null;
-  if (!ledgerPath && policy.ledger) ledgerPath = isAbsolute(policy.ledger) ? policy.ledger : join(dir, policy.ledger);
-  if (!ledgerPath && needsLedger(policy)) ledgerPath = join(dir, 'agentwallet-ledger.jsonl');
-  return { policy, path: file, hash, ledgerPath };
+  const named = ledgerEnv || policy.ledger || (needsLedger(policy) ? 'agentwallet-ledger.jsonl' : '');
+  const ledgerPath = named ? resolve(dir, named) : null;
+  // A relative AGENTWALLET_LEDGER was read from the directory the server was
+  // started in, which an MCP client sets to whatever folder is open, so one
+  // budget became a budget per folder with nothing said (until 1.14.46). It
+  // is read beside the policy now, as the policy's own "ledger" is. A ledger
+  // already kept the old way holds spends that still count, so the server
+  // stops rather than go on from a new one or an empty one. Two that both hold
+  // spends cannot be joined, and an old one may lie in every folder that was
+  // ever open, so then the server starts and says which file is not counted.
+  let ledgerNotice: string | undefined;
+  if (ledgerEnv && !isAbsolute(ledgerEnv) && ledgerPath) {
+    const old = resolve(ledgerEnv);
+    const started = holdsEntries(ledgerPath);
+    if (holdsEntries(old) && !(started && realpathSync(old) === realpathSync(ledgerPath))) {
+      if (!started) throw new Error(
+        `AGENTWALLET_LEDGER is the relative path "${ledgerEnv}", which is read from the policy's directory since 1.14.46: ${ledgerPath}. That ledger is missing or empty, and there is one in the directory this server was started in, ${old}, ` +
+        `whose spends would no longer be counted. Either set AGENTWALLET_LEDGER to ${old}, or move that file to ${ledgerPath}.`
+      );
+      ledgerNotice = `the spends in ${old} are not counted. A relative AGENTWALLET_LEDGER was read from the directory of the start until 1.14.46, and both that file and the ledger in use, ${ledgerPath}, hold entries. Move the old file away once its spends are older than the longest window of the policy.`;
+    }
+  }
+  return { policy, path: file, hash, ledgerPath, ...(ledgerNotice ? { ledgerNotice } : {}) };
+}
+
+/** Is there a file here with something in it? Each start creates the ledger it is to use, and an empty one holds no spend. */
+function holdsEntries(path: string): boolean {
+  try { const s = statSync(path); return s.isFile() && s.size > 0; } catch { return false; }
 }
 
 /** A budget is only meaningful across restarts, so it needs a file. */

@@ -40,7 +40,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { nonceManager } from 'viem/nonce';
 import { lookupTrustedDecimals, maxAuthWindowSeconds } from './x402-payment.js';
 import { wrappedNativeAddress, nativeCoinToken, NATIVE_COIN_TOKENS } from './wrapped-native.js';
-import { aggregatedCalls, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
+import { assertOwnBytes, isAggregate, aggregatedCalls, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
 import { typedDataFor, type Eip3009Authorization } from './x402-eip3009.js';
 import { uptoTypedData, type UptoPermit2Authorization } from './x402-permit2.js';
@@ -241,16 +241,45 @@ export function envSwitch(name: (typeof SWITCH_ENV)[number], onByDefault: boolea
  * cap set, under a spend policy, and wherever an unlimited approval is
  * refused. An operator with no cap and no policy who has allowed unlimited
  * approvals has no guard left for it to pass, and it goes out as before.
+ *
+ * The same call wrapped in a batch is refused on the same terms since
+ * 1.14.46. There the batch contract is the caller, so a delegate that asks
+ * for the wallet itself turns it away; one that trusts the transaction's
+ * origin would not, and no batch has a reason to call the wallet.
  */
 export function selfCallRefusal(to: string, data?: string): string | null {
-  if (!data || data === '0x') return null;
-  if (String(to).toLowerCase() !== getLocalAddress().toLowerCase()) return null;
-  const capSet = (process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim() !== '' || (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim() !== '';
-  const policySet = (process.env.AGENTWALLET_POLICY || '').trim() !== '';
-  if (!capSet && !policySet && envSwitch('AGENTWALLET_ALLOW_UNLIMITED_APPROVAL', false)) return null;
-  return `Blocked by local guard: calldata sent to the wallet's own address (${to}) is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
+  if (!data || data === '0x' || !selfCallGuarded()) return null;
+  const own = getLocalAddress();
+  let wrapped = false;
+  if (String(to).toLowerCase() !== own.toLowerCase()) {
+    try { wrapped = wrapsCallTo(to, data, own); } catch (e) {
+      const why = (e as Error).message;
+      return why.startsWith('Blocked by local guard') ? why : `Blocked by local guard: ${why}`;
+    }
+    if (!wrapped) return null;
+  }
+  return `Blocked by local guard: calldata sent to the wallet's own address (${own})${wrapped ? `, wrapped in a batch sent to ${to},` : ''} is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
     `runs the delegate's code as the wallet itself, moving the wallet's own balances in calls that no cap, spend policy or approval rule here can read. ` +
     `Send to the token or the recipient directly. Nothing was signed.`;
+}
+
+/** Is any guard set that a call to the wallet's own address would pass? */
+function selfCallGuarded(): boolean {
+  const capSet = (process.env.AGENTWALLET_MAX_TX_NATIVE || '').trim() !== '' || (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim() !== '';
+  const policySet = (process.env.AGENTWALLET_POLICY || '').trim() !== '';
+  return capSet || policySet || !envSwitch('AGENTWALLET_ALLOW_UNLIMITED_APPROVAL', false);
+}
+
+/**
+ * Does a batch carry calldata for `account`, at whatever depth? False for a
+ * call that wraps nothing. Throws when a batch cannot be decoded, or is
+ * nested deeper than is read: what it calls cannot then be ruled out.
+ */
+export function wrapsCallTo(to: string, data: string, account: string, depth = 0): boolean {
+  if (!isAggregate(data) && !CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()]) return false;
+  if (depth > 2) throw new Error(`the batch sent to ${to} is nested deeper than is read, so a call to the wallet's own address inside it cannot be ruled out; refused. Nothing was signed.`);
+  const calls: Array<{ to: string; data: string }> = aggregatedCalls(data) ?? multicallList(to, data).map((c) => ({ to, data: c }));
+  return calls.some((c) => c.data !== '0x' && (c.to.toLowerCase() === account.toLowerCase() || wrapsCallTo(c.to, c.data, account, depth + 1)));
 }
 
 /**
@@ -494,7 +523,9 @@ const PERMIT2_AMOUNTS: Record<string, { params: readonly unknown[]; read: (a: re
 function multicallList(to: string, data: string): readonly string[] {
   try {
     const decoded = decodeAbiParameters(CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()], ('0x' + data.slice(10)) as Hex) as readonly unknown[];
-    return decoded[decoded.length - 1] as readonly string[];
+    const calls = decoded[decoded.length - 1] as readonly string[];
+    assertOwnBytes(calls.map((c) => ({ data: c })), data);
+    return calls;
   } catch {
     throw new Error(`Blocked by local guard: the multicall sent to ${to} could not be decoded into the calls it wraps; refused rather than let through unread.`);
   }
@@ -801,12 +832,35 @@ async function settleAllowanceHolds(key: string, chainId: number): Promise<void>
    increase is therefore refused while the wallet has a nonce waiting that
    this process did not broadcast (1.14.32). The two counts come from the
    node: one that reports no pending transactions shows no gap, and the
-   check then passes as it did before. */
-const broadcastNonces = new Map<number, Set<number>>();
-function noteBroadcastNonce(chainId: number, nonce: number): void {
-  const set = broadcastNonces.get(chainId) ?? new Set<number>();
-  set.add(nonce);
-  broadcastNonces.set(chainId, set);
+   check then passes as it did before.
+
+   A nonce alone does not say whose transaction is waiting. One the node
+   refused, or took and later dropped, leaves its nonce free, and a second
+   client can put an increase of its own there; the nonce was still taken for
+   this process's, and the next increase passed on top of it. So the hash of
+   each transaction is kept with its nonce, and past the first minutes after a
+   broadcast the node accepted, or at once after one it did not, the node is
+   asked whether it still has that transaction (1.14.46). */
+type OwnBroadcast = { hash: string; accepted: number };
+const broadcastNonces = new Map<number, Map<number, OwnBroadcast[]>>();
+function noteBroadcastNonce(chainId: number, nonce: number, hash: string): OwnBroadcast {
+  const byNonce = broadcastNonces.get(chainId) ?? new Map<number, OwnBroadcast[]>();
+  const sent = { hash, accepted: 0 };
+  const before = byNonce.get(nonce) ?? [];
+  byNonce.set(nonce, [...before.filter((s, i) => s.accepted > 0 || i >= before.length - 7), sent]); // one the node took always stays listed
+  broadcastNonces.set(chainId, byNonce);
+  return sent;
+}
+/** Is the transaction waiting at a nonce one this process sent there? */
+async function isOwnPending(pub: ReturnType<typeof clients>['pub'], sent: OwnBroadcast[] | undefined): Promise<boolean> {
+  if (!sent?.length) return false;
+  const now = Date.now();
+  if (sent.some((s) => s.accepted > 0 && now - s.accepted < ALLOWANCE_HOLD_MS)) return true;
+  for (const s of sent) {
+    const known = await pub.request({ method: 'eth_getTransactionByHash', params: [s.hash as Hex] });
+    if (known) return true;
+  }
+  return false;
 }
 /** The lowest nonce waiting to be mined that this process did not broadcast, or null. Throws when the node will not give the counts. */
 async function foreignPendingNonce(chainId: number): Promise<number | null> {
@@ -818,8 +872,8 @@ async function foreignPendingNonce(chainId: number): Promise<number | null> {
   ]);
   if (!Number.isInteger(mined) || !Number.isInteger(pending)) throw new Error('the node gave no usable transaction count');
   const own = broadcastNonces.get(chainId);
-  if (own) for (const n of own) if (n < mined) own.delete(n); // mined: nothing left to compare
-  for (let n = mined; n < pending && n < mined + 1024; n++) if (!own?.has(n)) return n;
+  if (own) for (const n of [...own.keys()]) if (n < mined) own.delete(n); // mined: nothing left to compare
+  for (let n = mined; n < pending && n < mined + 1024; n++) if (!(await isOwnPending(pub, own?.get(n)))) return n;
   return null;
 }
 function releaseAllowanceHolds(owner: object): void {
@@ -1578,7 +1632,7 @@ async function localSendGuarded(
   const localHash = keccak256(signed);
   let reported: string;
   stage.broadcast = true;
-  noteBroadcastNonce(chainId, nonce); // this process's own, for the allowance check (1.14.32)
+  const sent = noteBroadcastNonce(chainId, nonce, localHash); // this process's own, for the allowance check (1.14.32)
   try {
     reported = await pub.sendRawTransaction({ serializedTransaction: signed });
   } catch (e) {
@@ -1586,7 +1640,9 @@ async function localSendGuarded(
     // Marked, not worded: the ledger keeps this spend counted because of the marker, never because of the text (1.14.3).
     throw markMaybeLive(new Error(`Broadcast of transaction ${localHash} (nonce ${nonce}) failed: ${(e as Error).message.split('\n')[0]}. The transaction is signed and MAY be live if the node forwarded it before answering; check the hash on an explorer before retrying.`), localHash);
   }
-  if (reported.toLowerCase() !== localHash.toLowerCase()) {
+  // A node that names another transaction is not taken at its word for this one.
+  if (reported.toLowerCase() === localHash.toLowerCase()) sent.accepted = Date.now();
+  else {
     throw markMaybeLive(new Error(`Transaction ${localHash} (nonce ${nonce}) was BROADCAST, but the node answered with a different hash (${scrubRpcSecrets(String(reported)).slice(0, 80)}), so it cannot be trusted about its fate. Verify ${localHash} on an explorer before retrying.`), localHash);
   }
 

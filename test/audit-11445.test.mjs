@@ -226,7 +226,7 @@ console.log('\nR. The token risk verdict\n');
     assert.deepEqual(flags({ lp_holders: lp(0.99) }), ['liquidity_unlocked']);
   });
   await check('the serious ones are not low, and all of them together are high', () => {
-    for (const more of [{ can_take_back_ownership: '1' }, { honeypot_with_same_creator: '1' }, { cannot_buy: '1' }, { lp_holders: lp(0.99) }]) assert.equal(assessGoPlus({ ...clean, ...more }).level, 'medium', JSON.stringify(more));
+    for (const more of [{ can_take_back_ownership: '1' }, { cannot_buy: '1' }, { lp_holders: lp(0.99) }]) assert.equal(assessGoPlus({ ...clean, ...more }).level, 'medium', JSON.stringify(more));
     assert.equal(assessGoPlus({ ...clean, can_take_back_ownership: '1', honeypot_with_same_creator: '1', cannot_buy: '1', lp_holders: lp(0.99) }).level, 'high');
   });
   await check('control: liquidity that is locked, held by a contract or spread out is not flagged', () => { for (const h of [lp(0.99, 1), lp(0.99, 0, 1), lp(0.3)]) assert.deepEqual(flags({ lp_holders: h }), []); });

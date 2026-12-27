@@ -193,7 +193,9 @@ export function resolveNetworkChainId(network: string): number | null {
 
 /** An integer base-unit amount in canonical form: "0010000" and "10000" are one amount, not two cache keys. */
 export function normalizeRawAmount(raw: string): string {
-  if (!/^\d+$/.test(raw)) throw new Error(`x402: invalid amount "${String(raw).slice(0, 80)}" in the payment requirements (expected integer base units).`);
+  // A uint256 has at most 78 digits. An offer with a longer amount is dropped
+  // when the endpoint's answer is parsed; the same bound holds here for whoever calls this (1.14.46).
+  if (!/^\d{1,78}$/.test(raw)) throw new Error(`x402: invalid amount "${String(raw).slice(0, 80)}" in the payment requirements (expected integer base units).`);
   return BigInt(raw).toString();
 }
 

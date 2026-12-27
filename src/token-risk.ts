@@ -64,7 +64,10 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   // or a limit the owner can move is common in tokens that trade normally.
   add(flag(r.can_take_back_ownership), 'ownership_reclaimable', 40, 'Ownership can be taken back after it was given up, and the owner powers with it.');
   const siblings = num(r.honeypot_with_same_creator);
-  add(siblings !== null && siblings > 0, 'creator_made_honeypots', 40, 'The same creator made a honeypot.');
+  // GoPlus counts this for tokens in wide use as well (wstETH on Ethereum
+  // carries 1 and Aave's aUSDC 19, read December 2026), so by itself it is
+  // named and does not reach "medium" (1.14.46).
+  add(siblings !== null && siblings > 0, 'creator_made_honeypots', 20, 'GoPlus links the creator of this token to a honeypot. It says so of some well-known tokens too.');
   add(flag(r.cannot_buy), 'cannot_buy', 25, 'GoPlus could not buy this token: it may not be for sale, or it blocks some buyers.');
   add(flag(r.anti_whale_modifiable), 'limits_modifiable', 10, 'The contract can change the largest trade or holding it allows; a very small limit stops all trading.');
   add(flag(r.is_whitelisted), 'whitelist', 10, 'The contract has a whitelist; other addresses may not be able to trade normally.');
@@ -108,10 +111,13 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   // not an owner power either: it is what a trade in the token costs now, and
   // a record that is trust-listed and taxed at 100% read "low" (until
   // 1.14.38). Holder concentration and liquidity stay under the trust list: a
-  // well-known token is often held mostly by one custodian or issuer.
+  // well-known token is often held mostly by one custodian or issuer. A token
+  // that cannot be bought is the other half of one that cannot be sold in
+  // full, so it keeps its score too (1.14.46). The creator's other tokens do
+  // not say what this one does, and stay under the trust list.
   if (flag(r.trust_list)) {
     notes.push('On GoPlus trust list (well-known token).');
-    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all', 'buy_tax_high', 'sell_tax_high'];
+    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all', 'cannot_buy', 'buy_tax_high', 'sell_tax_high'];
     if (!flags.some(f => contradictsTrust.includes(f))) score = Math.min(score, 5);
   }
   score = Math.min(100, score);

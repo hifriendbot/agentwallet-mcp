@@ -29,6 +29,7 @@ import { openKeyfile } from './keyfile.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
 import { markMaybeLive, isMaybeLive, connectionNeverMade } from './maybe-live.js';
 import { assertToolCallLive } from './cancel.js';
+import { feeCapWei } from './local-wallet.js';
 
 /* ── Program IDs ─────────────────────────────────────────────────── */
 
@@ -201,6 +202,30 @@ function assertWithinSolCap(lamports: bigint) {
   }
 }
 
+/** What the cluster charges for each signature. No priority fee is added here, so this is the whole fee. */
+const LAMPORTS_PER_SIGNATURE = 5000n;
+
+/**
+ * The network fee of a Solana send, held to AGENTWALLET_MAX_FEE_NATIVE as the
+ * fee of an EVM send is. The setting was read by the EVM signer alone, while
+ * the documentation said it bounds the fee of each transaction (until 1.14.46).
+ */
+function assertWithinSolFeeCap(signatures = 1): void {
+  const fee = LAMPORTS_PER_SIGNATURE * BigInt(signatures);
+  if (fee * 10n ** 9n <= feeCapWei()) return; // the cap is read at 18 decimals, a lamport is 10^-9
+  throw new Error(`Blocked by local guard: the network fee of this transaction (${fee} lamports) is above AGENTWALLET_MAX_FEE_NATIVE (${(process.env.AGENTWALLET_MAX_FEE_NATIVE || '').trim()}), which only the operator can change. Nothing was signed.`);
+}
+
+/**
+ * An address as a public key. Decoding base58 takes time that grows with the
+ * square of its length, so a text longer than any address is refused before
+ * it is decoded: 100,000 characters held the server for seconds (1.14.46).
+ */
+function publicKey(text: string): PublicKey {
+  if (typeof text !== 'string' || text.length > 44) throw new Error(`"${String(text).slice(0, 44)}" is not a Solana address.`);
+  return new PublicKey(text);
+}
+
 /**
  * Bound SPL movement. AGENTWALLET_MAX_TX_SOL only ever covered native SOL, so
  * an SPL transfer, which is how USDC moves on Solana and the whole point of the
@@ -229,7 +254,7 @@ export async function mintDecimalsStrict(mint: string, chainId: number): Promise
   try {
     const conn = connection(chainId);
     await assertCluster(conn, chainId);
-    const info = await conn.getParsedAccountInfo(new PublicKey(mint));
+    const info = await conn.getParsedAccountInfo(publicKey(mint));
     const data: any = info?.value?.data;
     const d = Number(data?.parsed?.info?.decimals);
     return Number.isInteger(d) && d >= 0 && d <= 36 ? d : null;
@@ -263,6 +288,7 @@ function assertWithinSplCap(rawAmount: bigint, decimals: number) {
 export function solanaPaymentCapRefusal(mint: string, raw: string, decimals: number): string | null {
   try {
     if (mint) assertWithinSplCap(BigInt(raw), decimals); else assertWithinSolCap(BigInt(raw));
+    assertWithinSolFeeCap();
     return null;
   } catch (e) {
     return String((e as Error).message);
@@ -282,6 +308,7 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
   const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
   tx.recentBlockhash = blockhash;
   tx.feePayer = payer.publicKey;
+  assertWithinSolFeeCap(tx.compileMessage().header.numRequiredSignatures);
   assertToolCallLive('signing'); // the reads before this wait on the node; a call cancelled meanwhile is not signed (1.14.37)
   tx.sign(payer);
   if (!tx.signature) throw new Error('The transaction could not be signed.');
@@ -443,7 +470,7 @@ export async function localSplBalance(mintStr: string, chainId = 900) {
   const conn = connection(chainId);
   await assertCluster(conn, chainId); // as localSolBalance (1.14.20)
   const owner = getSolanaKeypair().publicKey;
-  const mint = new PublicKey(mintStr);
+  const mint = publicKey(mintStr);
   const tokenProgram = await tokenProgramFor(conn, mint);
   const ata = associatedTokenAddress(owner, mint, tokenProgram);
 
@@ -483,12 +510,12 @@ export async function localSolTransfer(to: string, lamports: string, chainId = 9
 
   const conn = connection(chainId);
   await assertCluster(conn, chainId);
-  await assertRecipientIsWallet(conn, new PublicKey(to));
+  await assertRecipientIsWallet(conn, publicKey(to));
   const payer = getSolanaKeypair();
   const tx = new Transaction().add(
     SystemProgram.transfer({
       fromPubkey: payer.publicKey,
-      toPubkey: new PublicKey(to),
+      toPubkey: publicKey(to),
       lamports: Number(amount),
     })
   );
@@ -580,8 +607,8 @@ export async function localSplTransfer(
   if (decimals !== real) throw new Error(`decimals ${decimals} was passed but mint ${mintStr} has ${real} decimals; refusing to scale the amount by the wrong factor.`);
   assertWithinSplCap(BigInt(rawAmount), real);
   const payer = getSolanaKeypair();
-  const mint = new PublicKey(mintStr);
-  const recipient = new PublicKey(to);
+  const mint = publicKey(mintStr);
+  const recipient = publicKey(to);
   await assertRecipientIsWallet(conn, recipient);
   const { tokenProgram, destAta, rent } = await destinationAccount(conn, mint, recipient);
   // The policy read this account before it reserved the spend, and this is a
@@ -670,7 +697,7 @@ async function destinationAccount(conn: Connection, mint: PublicKey, recipient: 
 export async function splAccountRent(mintStr: string, to: string, chainId = 900): Promise<bigint> {
   const conn = connection(chainId);
   await assertCluster(conn, chainId);
-  return (await destinationAccount(conn, new PublicKey(mintStr), new PublicKey(to))).rent;
+  return (await destinationAccount(conn, publicKey(mintStr), publicKey(to))).rent;
 }
 
 const TOKEN_ACCOUNT_SIZE = 165;

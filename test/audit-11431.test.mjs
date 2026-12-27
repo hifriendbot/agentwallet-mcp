@@ -426,7 +426,7 @@ console.log('\nH. What a pending approval holds against the token cap is kept un
 
 const ERC20 = parseAbi(['function increaseAllowance(address,uint256) returns (bool)', 'function approve(address,uint256) returns (bool)']);
 const hex64 = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
-const chain = { mined: 5, countFails: false, allowance: new Map(), broadcasts: [] }; // five transactions mined before the test starts
+const chain = { mined: 5, countFails: false, allowance: new Map(), broadcasts: [], hashes: new Set() }; // five transactions mined before the test starts
 const nodeH = createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
@@ -439,7 +439,8 @@ const nodeH = createServer((req, res) => {
       return reply({ result: '0x' + (5 + chain.broadcasts.length).toString(16) }); // pending: everything handed to the node
     }
     if (rpc.method === 'eth_estimateGas') return reply({ result: '0x186a0' });
-    if (rpc.method === 'eth_sendRawTransaction') { chain.broadcasts.push(parseTransaction(rpc.params[0])); return reply({ result: keccak256(rpc.params[0]) }); }
+    if (rpc.method === 'eth_sendRawTransaction') { chain.broadcasts.push(parseTransaction(rpc.params[0])); chain.hashes.add(keccak256(rpc.params[0])); return reply({ result: keccak256(rpc.params[0]) }); }
+    if (rpc.method === 'eth_getTransactionByHash') return reply({ result: chain.hashes.has(rpc.params[0]) ? { hash: rpc.params[0], blockNumber: null } : null }); // asked since 1.14.46
     if (rpc.method === 'eth_call') {
       const data = String(rpc.params?.[0]?.data || '');
       if (data.startsWith('0x313ce567')) return reply({ result: hex64(6) });

@@ -11,6 +11,7 @@
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { isAbsolute } from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { decodeAbiParameters, isAddress } from 'viem';
@@ -61,10 +62,10 @@ import {
   localSignMessage,
   resolveRpcUrl,
 } from './local-wallet.js';
-import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain } from './local-wallet.js';
+import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain, wrapsCallTo } from './local-wallet.js';
 import { WRAPPED_NATIVE, wrappedNativeAddress, coinHasToken } from './wrapped-native.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
-import { aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
+import { assertOwnBytes, aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, DelegateEntryError, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
 import {
   buildUptoAuthorization, uptoPayload, permit2AllowanceCalldata, permit2ApproveCalldata, decodeUint, permit2Address,
   facilitatorAddressOf, X402_UPTO_PERMIT2_PROXY,
@@ -133,6 +134,10 @@ try {
     // to stderr on every ledger line (until 1.14.27).
     if (u.username || u.password) throw new Error('AGENTWALLET_WEBHOOK_URL must not carry credentials (user:password@host): such a URL cannot be fetched. Sign the lines with AGENTWALLET_WEBHOOK_SECRET.');
   }
+  // Said before the ledger is opened, so it is there to read when that fails.
+  const ledgerSetting = (process.env.AGENTWALLET_LEDGER || '').trim();
+  if (ledgerSetting && !isAbsolute(ledgerSetting)) console.error(`AgentWallet MCP: AGENTWALLET_LEDGER is a relative path; the ledger in use is ${POLICY.ledgerPath}.${POLICY.path ? '' : ' With no policy it is read from the directory the server was started in, so each directory has its own. Set an absolute path to keep one.'}`);
+  if (POLICY.ledgerNotice) console.error(`AgentWallet MCP: WARNING, ${POLICY.ledgerNotice}`);
   LEDGER = new Ledger(POLICY.ledgerPath, webhookUrl ? { url: webhookUrl, secret: (process.env.AGENTWALLET_WEBHOOK_SECRET || '').trim() } : null);
   if (LEDGER.integrity) console.error(`AgentWallet MCP: WARNING, the ledger at ${POLICY.ledgerPath} is not intact (${LEDGER.integrity}). Every spend is refused until it is looked at.`);
 } catch (e) {
@@ -726,7 +731,9 @@ function wrappedCalls(data: string, to: string): Array<{ to: string; data: strin
   const shape = MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()];
   if (!shape) return null;
   const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
-  return (decoded[decoded.length - 1] as readonly string[]).map((c) => ({ to, data: c }));
+  const calls = (decoded[decoded.length - 1] as readonly string[]).map((c) => ({ to, data: c }));
+  assertOwnBytes(calls, data);
+  return calls;
 }
 
 /** Does this selector wrap a list of calls? */
@@ -743,7 +750,8 @@ function multicallCalls(data: string, to: string, chainId: number): Array<{ to: 
   let calls: Array<{ to: string; data: string; value?: bigint }> | null;
   try {
     calls = wrappedCalls(data, to);
-  } catch {
+  } catch (e) {
+    if (e instanceof DelegateEntryError) throw new Error(`policy: ${e.message}`);
     throw new Error(`policy: the ${name} sent to ${to} could not be decoded into the calls it wraps; refused rather than passed unread. Nothing was signed.`);
   }
   if (!calls) return null;
@@ -809,7 +817,8 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
   let calls: Array<{ to: string; data: string }> | null;
   try {
     calls = wrappedCalls(data, to);
-  } catch {
+  } catch (e) {
+    if (e instanceof DelegateEntryError) throw e;
     throw new Error(`the multicall sent to ${to} could not be decoded into the calls it wraps, so an unlimited approval inside it cannot be ruled out; refused rather than passed unread. ${optIn}`);
   }
   if (!calls) return null;
@@ -1721,7 +1730,8 @@ function signerRoute(method: string, path: string): 'spend' | 'x402' | null {
  * terms: under a spend policy, and wherever an unlimited approval is refused.
  * The address comes from the API host, which holds the key; a read that
  * fails, or that names no usable address (1.14.40), refuses, and an address
- * is kept once it has been read.
+ * is kept once it has been read. A batch that wraps such a call is refused
+ * as the call is (1.14.46).
  */
 const hostedWalletAddress = new Map<string, string>();
 async function assertNotHostedSelfCall(walletId: string, body: Record<string, unknown>, chainId: number): Promise<void> {
@@ -1746,8 +1756,9 @@ async function assertNotHostedSelfCall(walletId: string, body: Record<string, un
     }
     hostedWalletAddress.set(walletId, own);
   }
-  if (own.toLowerCase() !== to.toLowerCase()) return;
-  throw new Error(`calldata sent to the wallet's own address (${to}) is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
+  const wrapped = own.toLowerCase() !== to.toLowerCase();
+  if (wrapped && !wrapsCallTo(to, data, own)) return;
+  throw new Error(`calldata sent to the wallet's own address (${own})${wrapped ? `, wrapped in a batch sent to ${to},` : ''} is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
     `runs the delegate's code as the wallet itself, moving the wallet's own balances in calls that no spend policy or approval rule here can read. ` +
     `Send to the token or the recipient directly. Nothing was signed.`);
 }
@@ -2849,13 +2860,26 @@ const AddressSchema = z.string().regex(
 const AmountSchema = z.string().max(100, 'at most 100 characters');
 const RawValueSchema = z.string().max(78, 'at most 78 digits (a uint256 has no more)').regex(/^\d+$/, 'decimal integer string');
 const GasFieldSchema = z.string().max(78, 'at most 78 digits');
+/**
+ * Calldata, bounded the same way (1.14.46). It is read byte by byte under a
+ * deny list, and tens of megabytes held the server while it was. 512 kB is
+ * several times what a node accepts in one transaction (128 kB is usual).
+ * The check stops there, so the hex test never runs on a longer text.
+ */
+const CalldataSchema = z.string().max(2 + 2 * 512 * 1024, { message: 'at most 512 kB of calldata', abort: true });
+/** A token, by its address or its mint: 42 or 44 characters. Decoding a mint takes time with the square of its length. */
+const TokenSchema = z.string().max(100, { message: 'at most 100 characters', abort: true });
+/** A URL. Servers take 8 to 16 kB of one, and reading a very long host name takes seconds. */
+const UrlSchema = z.string().max(16384, { message: 'at most 16384 characters', abort: true }).url();
+/** Request headers as JSON text; servers take 8 to 16 kB of them. */
+const HeadersSchema = z.string().max(65536, { message: 'at most 65536 characters', abort: true });
 const ChainIdSchema = z.number().int().positive('a chain id is a whole number above zero').max(Number.MAX_SAFE_INTEGER);
 const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole number above zero').max(Number.MAX_SAFE_INTEGER).optional();
 
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.45',
+    version: '1.14.46',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3010,11 +3034,11 @@ tool(
     to: AddressSchema.describe('Destination address (0x-prefixed for EVM, Base58 for Solana)'),
     chain_id: OptionalChainIdSchema.describe('Chain ID (defaults to wallet\'s default)'),
     value: RawValueSchema.default('0').describe('Value in wei/lamports (decimal integer string; no hex, no decimals)'),
-    data: z.string().regex(/^(0x([0-9a-fA-F]{2})*)?$/, '0x-prefixed even-length hex').default('').describe('Hex-encoded calldata (0x-prefixed) for EVM contract calls'),
+    data: CalldataSchema.regex(/^(0x([0-9a-fA-F]{2})*)?$/, '0x-prefixed even-length hex').default('').describe('Hex-encoded calldata (0x-prefixed) for EVM contract calls'),
     gas_limit: GasFieldSchema.optional().describe('Gas limit, EVM only (auto-estimated if omitted)'),
     max_fee: GasFieldSchema.optional().describe('Max fee per gas in wei, EVM only (auto if omitted)'),
     priority_fee: GasFieldSchema.optional().describe('Max priority fee per gas in wei, EVM only (auto if omitted)'),
-    token_mint: z.string().optional().describe('SPL token mint address — Solana only (for SPL token transfers)'),
+    token_mint: TokenSchema.optional().describe('SPL token mint address, Solana only (for SPL token transfers)'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('SPL token decimals, Solana only (6 for USDC)'),
   },
   async ({ wallet_id, to, chain_id, value, data, gas_limit, max_fee, priority_fee, token_mint, token_decimals }) => {
@@ -3066,11 +3090,11 @@ tool(
     to: AddressSchema.describe('Destination address (0x-prefixed for EVM, Base58 for Solana)'),
     chain_id: OptionalChainIdSchema.describe('Chain ID (defaults to wallet\'s default)'),
     value: RawValueSchema.default('0').describe('Value in wei/lamports (decimal integer string; no hex, no decimals)'),
-    data: z.string().regex(/^(0x([0-9a-fA-F]{2})*)?$/, '0x-prefixed even-length hex').default('').describe('Hex-encoded calldata (0x-prefixed) for EVM contract calls'),
+    data: CalldataSchema.regex(/^(0x([0-9a-fA-F]{2})*)?$/, '0x-prefixed even-length hex').default('').describe('Hex-encoded calldata (0x-prefixed) for EVM contract calls'),
     gas_limit: GasFieldSchema.optional().describe('Gas limit, EVM only (auto-estimated if omitted)'),
     max_fee: GasFieldSchema.optional().describe('Max fee per gas in wei, EVM only (auto if omitted)'),
     priority_fee: GasFieldSchema.optional().describe('Max priority fee per gas in wei, EVM only (auto if omitted)'),
-    token_mint: z.string().optional().describe('SPL token mint address — Solana only (for SPL token transfers)'),
+    token_mint: TokenSchema.optional().describe('SPL token mint address, Solana only (for SPL token transfers)'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('SPL token decimals, Solana only (6 for USDC)'),
   },
   async ({ wallet_id, to, chain_id, value, data, gas_limit, max_fee, priority_fee, token_mint, token_decimals }) => {
@@ -3161,7 +3185,7 @@ tool(
     'Use get_chains to find stablecoin addresses for each chain.',
   {
     wallet_id: z.number().int().describe('Wallet ID to check'),
-    token: z.string().describe('Token address (0x-prefixed ERC-20 contract for EVM, Base58 mint for Solana)'),
+    token: TokenSchema.describe('Token address (0x-prefixed ERC-20 contract for EVM, Base58 mint for Solana)'),
     chain_id: ChainIdSchema.describe('Chain ID to check on'),
     decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Taken from the response or the token contract when omitted'),
   },
@@ -3213,7 +3237,7 @@ tool(
     'Signs and broadcasts the transaction. Use get_chains to find stablecoin addresses.',
   {
     wallet_id: z.number().int().describe('Wallet ID to send from'),
-    token: z.string().describe('Token address (0x-prefixed ERC-20 contract for EVM, Base58 mint for Solana)'),
+    token: TokenSchema.describe('Token address (0x-prefixed ERC-20 contract for EVM, Base58 mint for Solana)'),
     to: AddressSchema.describe('Recipient address (0x-prefixed for EVM, Base58 for Solana)'),
     amount: AmountSchema.describe('Amount in human-readable format (e.g. "100" for 100 USDC)'),
     chain_id: ChainIdSchema.describe('Chain ID'),
@@ -3272,7 +3296,7 @@ tool(
   {
     chain_id: ChainIdSchema.describe('Chain ID'),
     to: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Contract address'),
-    data: z.string().describe('ABI-encoded calldata (0x-prefixed hex)'),
+    data: CalldataSchema.describe('ABI-encoded calldata (0x-prefixed hex)'),
   },
   async ({ chain_id, to, data }) => {
     if (isSolanaChain(chain_id)) {
@@ -3720,10 +3744,10 @@ tool(
     'The "upto" scheme is settled with a Permit2 authorization bounded by the cap. Returns the final response and the settlement ' +
     'receipt. Supports the x402 open payment standard (https://x402.org). max_payment can only lower the operator\'s cap for one call.',
   {
-    url: z.string().url().describe('The URL to access (will handle 402 payment if required)'),
+    url: UrlSchema.describe('The URL to access (will handle 402 payment if required)'),
     wallet_id: z.number().int().describe('Wallet ID to pay from'),
     method: z.string().default('GET').describe('HTTP method (GET, POST, PUT, DELETE)'),
-    headers: z.string().optional().describe(
+    headers: HeadersSchema.optional().describe(
       'Optional JSON string of additional request headers. Credentials placed here ' +
         '(Authorization, Cookie, API keys) are sent only to the origin in `url`; if the ' +
         'endpoint redirects to a different origin they are dropped, not forwarded.',
@@ -4434,7 +4458,8 @@ tool(
     // The server's claimed settled amount may be in base units or human units; it is inconsistent if it exceeds the maximum in either reading.
     const claimedStr = typeof settlement?.amount === 'string' ? settlement.amount.trim() : null;
     let claimedAboveMax = false;
-    if (claimedStr && /^\d+(\.\d+)?$/.test(claimedStr)) {
+    if (claimedStr && claimedStr.length > 100) claimedAboveMax = true; // no amount is that long, and turning it into a number takes time (1.14.46)
+    else if (claimedStr && /^\d+(\.\d+)?$/.test(claimedStr)) {
       try {
         // An integer claim is read as base units, a decimal one as human units; reading an integer both ways flagged every honest base-unit claim (round 6).
         claimedAboveMax = /^\d+$/.test(claimedStr) ? BigInt(claimedStr) > BigInt(rawAmount) : BigInt(parseUnits(claimedStr, trustedDecimals)) > BigInt(rawAmount);
@@ -4665,11 +4690,11 @@ tool(
     description: z.string().default('').describe('Description shown in the 402 response'),
     amount: AmountSchema.describe('Price in human-readable format (e.g. "0.01" for 0.01 USDC)'),
     token_type: z.enum(['erc20', 'spl', 'native']).default('erc20').describe('"erc20" for EVM stablecoins, "spl" for Solana SPL tokens, "native" for ETH/SOL/POL/etc.'),
-    token_address: z.string().default('').describe('Token contract address (ERC-20 for EVM, SPL mint Base58 for Solana). Required if token_type is "erc20" or "spl". Use get_chains to find stablecoin addresses.'),
+    token_address: TokenSchema.default('').describe('Token contract address (ERC-20 for EVM, SPL mint Base58 for Solana). Required if token_type is "erc20" or "spl". Use get_chains to find stablecoin addresses.'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Defaults to the chain native decimals for "native", else 6 (USDC); set it for any other token'),
     token_name: z.string().default('USDC').describe('Token display name (e.g. "USDC", "ETH")'),
     chain_id: ChainIdSchema.default(8453).describe('Chain ID for payments (8453=Base, 1=Ethereum, etc.)'),
-    resource_url: z.string().url().describe('URL of the protected resource to serve after payment verification'),
+    resource_url: UrlSchema.describe('URL of the protected resource to serve after payment verification'),
     resource_mime: z.string().default('application/json').describe('MIME type of the resource (e.g. "application/json", "text/plain")'),
   },
   async ({ wallet_id, name, description, amount, token_type, token_address, token_decimals, token_name, chain_id, resource_url, resource_mime }) => {
@@ -4747,7 +4772,7 @@ tool(
     description: z.string().optional().describe('New description'),
     amount: AmountSchema.optional().describe('New price in human-readable format (e.g. "0.05")'),
     token_decimals: z.number().int().min(0).max(36).optional().describe('Token decimals. Read from the paywall itself; a value passed here must agree with it'),
-    resource_url: z.string().url().optional().describe('New resource URL'),
+    resource_url: UrlSchema.optional().describe('New resource URL'),
     resource_mime: z.string().optional().describe('New MIME type'),
     is_active: z.boolean().optional().describe('Enable (true) or disable (false) the paywall'),
   },
@@ -4842,9 +4867,9 @@ tool(
     'wallet would pay (chain, asset, amount, recipient), whether the per-payment cap, the spend policy and the rolling budgets ' +
     'would allow it, and nothing is signed. Call it before pay_x402 when the price is unknown.',
   {
-    url: z.string().url().describe('The URL to quote'),
+    url: UrlSchema.describe('The URL to quote'),
     method: z.string().default('GET').describe('HTTP method the real request would use'),
-    headers: z.string().optional().describe('Optional JSON string of request headers, as for pay_x402'),
+    headers: HeadersSchema.optional().describe('Optional JSON string of request headers, as for pay_x402'),
     body: z.string().optional().describe('Optional request body, as for pay_x402'),
     prefer_chain: z.number().int().optional().describe('Preferred chain ID when several are offered'),
   },
@@ -5131,7 +5156,7 @@ tool(
     wallet_id: z.number().int().describe('Wallet ID (ignored in local mode)'),
     to: z.string().regex(/^0x[a-fA-F0-9]{40}$/).describe('Destination address'),
     value: AmountSchema.default('0').describe('Native amount in human units (e.g. "0.01" ETH)'),
-    data: z.string().optional().describe('Optional calldata (0x-prefixed hex)'),
+    data: CalldataSchema.optional().describe('Optional calldata (0x-prefixed hex)'),
     chain_id: ChainIdSchema.describe('EVM chain ID'),
   },
   async ({ wallet_id, to, value, data, chain_id }) => {

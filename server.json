@@ -6,12 +6,12 @@
     "url": "https://github.com/hifriendbot/agentwallet-mcp",
     "source": "github"
   },
-  "version": "1.14.45",
+  "version": "1.14.46",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "agentwallet-mcp",
-      "version": "1.14.45",
+      "version": "1.14.46",
       "transport": {
         "type": "stdio"
       },
@@ -214,7 +214,7 @@
         },
         {
           "name": "AGENTWALLET_MAX_FEE_NATIVE",
-          "description": "Local mode: the most a transaction may burn in fees (gas x max fee per gas), in native units; default 0.01",
+          "description": "Local mode: the most a transaction may burn in fees (gas x max fee per gas; on Solana the network fee), in native units; default 0.01",
           "isRequired": false,
           "format": "string",
           "isSecret": false
@@ -228,7 +228,7 @@
         },
         {
           "name": "AGENTWALLET_LEDGER",
-          "description": "Path of the append-only ledger the policy is enforced from (default: agentwallet-ledger.jsonl beside the policy file)",
+          "description": "Path of the append-only ledger the policy is enforced from (default: agentwallet-ledger.jsonl beside the policy file; a relative path is read from the policy file's directory)",
           "isRequired": false,
           "format": "string",
           "isSecret": false

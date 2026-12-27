@@ -58,6 +58,26 @@ export const SIGNED_TRANSFER_SELECTORS: ReadonlySet<string> = new Set([
   '137c29fe', 'fe8ec1a7', // Permit2 permitWitnessTransferFrom, one and batch
 ]);
 
+/**
+ * A batch entry marked as a delegatecall (1.14.46). It runs the target's code
+ * as the batch contract itself, so the entry does not say what is called or
+ * who is paid, and reading it as an ordinary call reported the wrong one.
+ */
+export class DelegateEntryError extends Error {}
+
+/**
+ * Refuses a batch whose wrapped calls add up to more than the calldata that
+ * carries them (1.14.46). Every entry of an ordinary encoding has bytes of its
+ * own, so they never do. Entries that point at the same bytes multiply the
+ * reading by their number at each level, and a batch of 12 kB held the server
+ * for seconds.
+ */
+export function assertOwnBytes(calls: ReadonlyArray<{ data: string }>, carrier: string): void {
+  let total = 0;
+  for (const c of calls) total += c.data.length - 2;
+  if (total > carrier.length) throw new Error('the wrapped calls share their bytes');
+}
+
 /** Is this calldata an aggregator call, by its selector? */
 export function isAggregate(data: string): boolean {
   const s = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(2, 10).toLowerCase() : '';
@@ -77,8 +97,11 @@ export function aggregatedCalls(data: string): AggregatedCall[] | null {
     if (s === MULTISEND) return unpack(String((decodeAbiParameters([{ type: 'bytes' }], args) as readonly unknown[])[0]).slice(2));
     const shape = SHAPES[s];
     const list = (decodeAbiParameters(shape.params as never, args) as readonly unknown[])[shape.list] as ReadonlyArray<ReadonlyArray<unknown>>;
-    return list.map((c) => ({ to: String(c[0]), data: String(c[shape.data]), value: shape.value === undefined ? 0n : c[shape.value] as bigint }));
-  } catch {
+    const calls = list.map((c) => ({ to: String(c[0]), data: String(c[shape.data]), value: shape.value === undefined ? 0n : c[shape.value] as bigint }));
+    assertOwnBytes(calls, data);
+    return calls;
+  } catch (e) {
+    if (e instanceof DelegateEntryError) throw e;
     throw new Error(`the aggregate call (selector 0x${s}) could not be decoded into the calls it wraps, so what it grants or moves cannot be read; refused rather than passed unread. Nothing was signed.`);
   }
 }
@@ -89,6 +112,7 @@ function unpack(hex: string): AggregatedCall[] {
   const HEAD = 2 + 40 + 64 + 64;
   for (let i = 0; i < hex.length;) {
     if (hex.length - i < HEAD) throw new Error('truncated');
+    if (hex.slice(i, i + 2) !== '00') throw new DelegateEntryError(`the multiSend call carries an entry that is not a plain call (operation ${Number('0x' + hex.slice(i, i + 2))}): a delegatecall runs its target's code as the batch contract, so what it calls and pays cannot be read; refused. Nothing was signed.`);
     const length = BigInt('0x' + hex.slice(i + 106, i + HEAD));
     if (length > BigInt((hex.length - i - HEAD) / 2)) throw new Error('truncated');
     const end = i + HEAD + Number(length) * 2;
