@@ -2879,7 +2879,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.46',
+    version: '1.14.47',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()

@@ -901,6 +901,7 @@ const CAP_APPROVAL_SELECTORS = new Set(['095ea7b3', '39509351', 'd73dd623', 'cae
    that names the spender: approve and both ERC-1363 approveAndCall shapes at
    word 0, EIP-2612 permit at word 1 (its word 0 is the owner, and only a
    permit for this wallet's own allowance is held). */
+const PERMIT_TO_CALLED_CONTRACT = new Set(['f3995c67', 'c2e3140a', '02c205f0', 'ee3e210b']); // selfPermit, selfPermitIfNecessary, supplyWithPermit, repayWithPermit
 const ABSOLUTE_APPROVAL_SPENDER_WORD: Record<string, number> = { '095ea7b3': 0, cae9ca51: 0, '3177029f': 0, d505accf: 1, '9fd5a6cf': 1 };
 
 /**
@@ -1259,8 +1260,10 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         for (const h of allowanceHolds.get(holdKey) ?? []) if (h.owner === hold && totalNow > h.total) h.total = totalNow;
       };
     }
-  } else if (hold && amount > 0n && (selector === 'f3995c67' || selector === 'c2e3140a')) {
-    // selfPermit: the spender is the contract called (1.14.42).
+  } else if (hold && amount > 0n && PERMIT_TO_CALLED_CONTRACT.has(selector)) {
+    // The spender is the contract called: selfPermit (1.14.42), and the permit
+    // in an Aave deposit or repayment (1.14.47). A repayment above the debt
+    // leaves the rest of the allowance standing.
     holdAllowance(`${chainId}:${token.toLowerCase()}:${to.toLowerCase()}`, amount, hold);
   } else if (hold && amount > 0n && ABSOLUTE_APPROVAL_SPENDER_WORD[selector] !== undefined) {
     // approve sets the allowance outright, and the wallet's transactions are
