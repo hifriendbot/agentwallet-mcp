@@ -40,7 +40,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { nonceManager } from 'viem/nonce';
 import { lookupTrustedDecimals, maxAuthWindowSeconds } from './x402-payment.js';
 import { wrappedNativeAddress, nativeCoinToken, NATIVE_COIN_TOKENS } from './wrapped-native.js';
-import { assertOwnBytes, isAggregate, aggregatedCalls, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
+import { assertOwnBytes, isAggregate, aggregatedCalls, batchPrecompileCalls, isBatchPrecompile, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
 import { typedDataFor, type Eip3009Authorization } from './x402-eip3009.js';
 import { uptoTypedData, type UptoPermit2Authorization } from './x402-permit2.js';
@@ -276,9 +276,11 @@ function selfCallGuarded(): boolean {
  * nested deeper than is read: what it calls cannot then be ruled out.
  */
 export function wrapsCallTo(to: string, data: string, account: string, depth = 0): boolean {
-  if (!isAggregate(data) && !CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()]) return false;
+  if (!isAggregate(data) && !isBatchPrecompile(to, data) && !CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()]) return false;
   if (depth > 2) throw new Error(`the batch sent to ${to} is nested deeper than is read, so a call to the wallet's own address inside it cannot be ruled out; refused. Nothing was signed.`);
-  const calls: Array<{ to: string; data: string }> = aggregatedCalls(data) ?? multicallList(to, data).map((c) => ({ to, data: c }));
+  let batch: Array<{ to: string; data: string }> | null;
+  try { batch = batchPrecompileCalls(to, data); } catch { throw new Error(`the batch sent to ${to} could not be decoded into the calls it runs, so a call to the wallet's own address inside it cannot be ruled out; refused. Nothing was signed.`); }
+  const calls: Array<{ to: string; data: string }> = batch ?? aggregatedCalls(data) ?? multicallList(to, data).map((c) => ({ to, data: c }));
   return calls.some((c) => c.data !== '0x' && (c.to.toLowerCase() === account.toLowerCase() || wrapsCallTo(c.to, c.data, account, depth + 1)));
 }
 
@@ -399,10 +401,8 @@ async function coinAt(reading: CoinReading, token: string): Promise<{ decimals: 
  * VFlow at 0x...0808), so on every chain but the built-in ones it is known
  * by its functions at a precompile address (1.14.44).
  */
-const PRECOMPILE_ADDRESS = /^0x0{36}[0-9a-f]{4}$/;
-const BATCH_PRECOMPILE_SELECTORS = new Set(['79df4b9c', 'cf0491c7', '96e292b8']); // batchSome, batchSomeUntilFailure, batchAll
 function assertNoBatchPrecompile(chainId: number, to: string, data: string): void {
-  if (DEFAULT_RPC[chainId] || !PRECOMPILE_ADDRESS.test(to.toLowerCase()) || !BATCH_PRECOMPILE_SELECTORS.has(data.slice(2, 10).toLowerCase())) return;
+  if (DEFAULT_RPC[chainId] || !isBatchPrecompile(to, data)) return;
   const set = ['AGENTWALLET_MAX_TX_NATIVE', ...(envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false) ? [] : ['AGENTWALLET_MAX_TX_TOKEN'])].filter((k) => (process.env[k] || '').trim());
   if (!set.length) return;
   throw new Error(`Blocked by local guard: the Batch precompile of chain ${chainId} runs a list of calls and coin transfers as the wallet itself, which ${set.join(' and ')} cannot hold together; refused. Send each call as its own transaction.`);
@@ -432,6 +432,12 @@ async function coinTakenBy(reading: CoinReading, to: string, data: Hex, relayed 
   const { chainId, wallet, probes } = reading;
   let taken = 0n;
   for (const c of signedCallsIn(to, data)) taken += await coinTakenBy(reading, c.to, c.data as Hex, true);
+  // The caps refuse a Batch precompile call whole; where the coin budget of a policy asks instead, what it runs is read as the wallet's own calls (1.14.48).
+  const batch = depth === 0 && !relayed ? batchCallsRead(to, data) : null;
+  if (batch) {
+    for (const c of batch) taken += await coinTakenBy(reading, c.to, c.data as Hex, false, depth + 1);
+    return taken;
+  }
   const selector = data.slice(2, 10).toLowerCase();
   if (CAP_MULTICALL_SHAPES[selector]) {
     // A list inside a list is refused, except at a contract that is not the coin's on a chain that is not in the
@@ -519,6 +525,14 @@ const PERMIT2_AMOUNTS: Record<string, { params: readonly unknown[]; read: (a: re
   fe8ec1a7: { params: [permitOf(listOf(P2_TOKEN)), listOf(P2_MOVE), { type: 'address' }, ...P2_WITNESS, { type: 'bytes' }], read: eachIn(0, 2) }, // the same, a batch
 };
 
+/** The calls a Batch precompile call runs, or null; throws when they cannot be decoded or are too many (1.14.48). */
+function batchCallsRead(to: string, data: string): Array<{ to: string; data: string; value: bigint }> | null {
+  let calls: Array<{ to: string; data: string; value?: bigint }> | null;
+  try { calls = batchPrecompileCalls(to, data); } catch { throw new Error(`Blocked by local guard: the Batch precompile call sent to ${to} could not be decoded into the calls it runs; refused rather than let through unread.`); }
+  if (calls && calls.length > AGGREGATE_MAX_CALLS) throw new Error(`Blocked by local guard: the Batch precompile call sent to ${to} runs ${calls.length} calls, more than the ${AGGREGATE_MAX_CALLS} this guard will read; refused.`);
+  return calls && calls.map((c) => ({ to: c.to, data: c.data, value: c.value ?? 0n }));
+}
+
 /** The calls a multicall wraps; throws when they cannot be decoded. */
 function multicallList(to: string, data: string): readonly string[] {
   try {
@@ -542,6 +556,7 @@ function multicallList(to: string, data: string): readonly string[] {
 function signedCallsIn(to: string, data: string, depth = 0): Array<{ to: string; data: string; of: number }> {
   let calls: Array<{ to: string; data: string }> | null = aggregatedCalls(data);
   if (depth > 0 && CAP_MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()]) calls = multicallList(to, data).map((c) => ({ to, data: c }));
+  if (depth > 0 && isBatchPrecompile(to, data)) calls = batchCallsRead(to, data);
   if (!calls) return [];
   if (depth > 1) throw new Error(`Blocked by local guard: an aggregate call wraps a batch that wraps another; refused rather than read to any depth.`);
   if (calls.length > AGGREGATE_MAX_CALLS) throw new Error(`Blocked by local guard: the aggregate call sent to ${to} wraps ${calls.length} calls, more than the ${AGGREGATE_MAX_CALLS} this guard will read; refused.`);
@@ -750,6 +765,20 @@ const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '
    privately 2026-11-08, 1.14.14). On a target that declines decimals() these
    two shapes are NFT calls and refused the same way. */
 const ERC721_SHARED_SELECTORS = new Set(['23b872dd', '095ea7b3']);
+/* Protocol calls that carry the wallet's own permit and give the cap nothing
+   to compare: the two DAI-style selfPermitAllowed calls have no amount, and
+   the V2 removeLiquidity...WithPermit calls and the short forms of the Aave L2
+   pools do not name the token the amount is of. The permit takes the place of the approval that the cap would
+   have judged, so while the cap is set they are refused (1.14.48). */
+const UNPRICED_PERMIT_CALLS: Record<string, string> = {
+  '4659a494': 'Uniswap selfPermitAllowed, which carries an unlimited permit',
+  a4a78f0c: 'Uniswap selfPermitAllowedIfNecessary, which carries an unlimited permit',
+  '2195995c': 'V2 router removeLiquidityWithPermit, which carries a permit of a pool token it does not name',
+  ded9382a: 'V2 router removeLiquidityETHWithPermit, which carries a permit of a pool token it does not name',
+  '5b0d5984': 'V2 router removeLiquidityETHWithPermitSupportingFeeOnTransferTokens, which carries a permit of a pool token it does not name',
+  '680dd47c': 'Aave L2 pool supplyWithPermit, which carries a permit of a token it gives only by a number',
+  '94b576de': 'Aave L2 pool repayWithPermit, which carries a permit of a token it gives only by a number',
+};
 /* The multicall shapes that run a list of calls on the called contract as the
    wallet (OpenZeppelin Multicall and the Uniswap periphery variants). The last
    parameter is the bytes[] of calls. */
@@ -895,8 +924,6 @@ function holdAllowance(key: string, total: bigint, owner: AllowanceHoldOwner): v
   heldAllowance(key); // drops what has lapsed, so a key that is only ever written cannot grow without bound
   allowanceHolds.set(key, [...(allowanceHolds.get(key) ?? []), { total, until: Date.now() + ALLOWANCE_HOLD_MS, owner }]);
 }
-/* The approvals in CAP_LAYOUTS, as opposed to the movers and withdrawals. */
-const CAP_APPROVAL_SELECTORS = new Set(['095ea7b3', '39509351', 'd73dd623', 'cae9ca51', '3177029f', 'd505accf', '9fd5a6cf', '87517c45', '02c205f0', 'ee3e210b', 'f3995c67', 'c2e3140a']);
 /* Calls that set the wallet's allowance to a spender outright, with the word
    that names the spender: approve and both ERC-1363 approveAndCall shapes at
    word 0, EIP-2612 permit at word 1 (its word 0 is the owner, and only a
@@ -983,7 +1010,7 @@ const CAP_LAYOUTS: Record<string, CapLayout> = {
  * call. Now both are priced, but only on the chain's own wrapped-native
  * contract; the same selectors on any other token stay refused.
  */
-async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: AllowanceHoldOwner, batchTotals?: Map<string, bigint>) {
+async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, valueWei = 0n, depth = 0, hold?: AllowanceHoldOwner, batchTotals?: Map<string, bigint>, inBatch = false) {
   if (depth === 0) assertNoBatchPrecompile(chainId, to, data);
   if (depth === 0) await assertCoinTokenWithinNativeCap(chainId, to, data, valueWei); // the native cap binds the coin's own token contract whether or not a token cap is set (1.14.42); it reads the whole call at once
   const cap = (process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim();
@@ -1000,17 +1027,22 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
   // 2026-12-02, 1.14.21). Each wrapped call goes through the guard first; the
   // batch itself is then judged below like any other calldata, so nothing that
   // was refused before passes now.
+  // The cap is per transaction, and a batch is one transaction. Each wrapped
+  // call used to be compared with the cap on its own, so 64 cap-sized
+  // transfers or withdrawals of one token went out under one signature. What
+  // the wrapped calls take of each token is added up: the movers and
+  // withdrawals since 1.14.23, and since 1.14.48 the approvals and permits of
+  // a multicall and the EIP-2612 permits of the wallet inside an aggregator
+  // call (the aggregator's own calls take nothing of the wallet's). An allowance can be drawn
+  // before the next call of the same batch grants it again (an Aave
+  // supplyWithPermit draws it itself), so the allowance each one leaves does
+  // not bound what the batch as a whole gives away.
+  const totals = batchTotals ?? new Map<string, bigint>();
   const batchShape = CAP_MULTICALL_SHAPES[selector];
   if (batchShape) {
-    if (depth > 0) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
+    if (depth > (inBatch ? 1 : 0)) throw new Error(`Blocked by local guard: a multicall sent to ${to} wraps another multicall; refused rather than read to any depth.`);
     const calls = multicallList(to, data);
     if (calls.length > CAP_MULTICALL_MAX_CALLS) throw new Error(`Blocked by local guard: the multicall sent to ${to} wraps ${calls.length} calls, more than the ${CAP_MULTICALL_MAX_CALLS} this guard will read; refused.`);
-    // The cap is per transaction, and a batch is one transaction. Each wrapped
-    // call used to be compared with the cap on its own, so 64 cap-sized
-    // transfers or withdrawals of one token went out under one signature.
-    // Since 1.14.23 what the wrapped movers and withdrawals take of each
-    // token is added up here across the batch.
-    const totals = new Map<string, bigint>();
     for (const c of calls) {
       if (c.length < 10) continue;
       try {
@@ -1020,10 +1052,21 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       }
     }
   }
-  // The signed calls an aggregator call wraps are judged as the same calls sent alone (1.14.42).
+  // With AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1 a Batch precompile call is let through, and the calls in it that can be priced are still held to the cap (1.14.48).
+  const batch = depth === 0 ? batchCallsRead(to, data) : null;
+  for (const c of batch ?? []) {
+    if (c.data.length < 10) continue;
+    if (isBatchPrecompile(c.to, c.data)) throw new Error(`Blocked by local guard: a Batch precompile call wraps another one, which AGENTWALLET_MAX_TX_TOKEN does not read; refused. Send the calls of the inner one directly.`);
+    try {
+      await assertWithinTokenCap(chainId, c.to as Address, c.data as Hex, c.value, depth + 1, hold, totals, true);
+    } catch (e) {
+      throw new Error(`${(e as Error).message} (This call is one of ${batch!.length} in a Batch precompile call.)`);
+    }
+  }
+  // The signed calls an aggregator call wraps are judged as the same calls sent alone (1.14.42), and added up (1.14.48).
   for (const c of signedCallsIn(to, data)) {
     try {
-      await assertWithinTokenCap(chainId, c.to as Address, c.data as Hex, 0n, depth + 1, hold);
+      await assertWithinTokenCap(chainId, c.to as Address, c.data as Hex, 0n, depth + 1, hold, totals);
     } catch (e) {
       throw new Error(`${(e as Error).message} (This call is one of ${c.of} wrapped in an aggregate call sent to ${to}.)`);
     }
@@ -1080,6 +1123,21 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         `AGENTWALLET_MAX_TX_TOKEN cannot tell which token that is, so it is refused rather than let through uncapped. Only the operator can allow it (AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1).`
       );
     }
+    if (UNPRICED_PERMIT_CALLS[selector]) {
+      throw new Error(
+        `Blocked by local guard: calldata selector 0x${selector} sent to ${to} is ${UNPRICED_PERMIT_CALLS[selector]}, so AGENTWALLET_MAX_TX_TOKEN cannot price it; refused rather than let through uncapped. ` +
+        `Approve the token for an exact amount, then send the call without the permit. Only the operator can allow it (AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1).`
+      );
+    }
+    // A DAI-style permit sent to a contract that is not a token, which can pass
+    // it on like the signed transfer above. It has no amount. One that takes an
+    // allowance away, or that another account signed, passes (1.14.48).
+    if (selector === '8fcbaf0c' && !/^0{64}$/.test(hex.slice(8 + 4 * 64, 8 + 5 * 64)) && ('0x' + hex.slice(8 + 24, 8 + 64)).toLowerCase() === getLocalAddress().toLowerCase()) {
+      throw new Error(
+        `Blocked by local guard: calldata selector 0x${selector} is a DAI-style permit aimed at ${to}, which is not a token contract and could pass it on to the token it was signed for; ` +
+        `it carries no amount, so AGENTWALLET_MAX_TX_TOKEN cannot price it and it is refused rather than let through uncapped. Only the operator can allow it (AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1).`
+      );
+    }
     return; // an ordinary contract call; it can only pull what an existing approval allows (see the note above)
   }
 
@@ -1133,15 +1191,16 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
       `Do not edit the environment or config to raise it.`
     );
   }
-  // Inside a multicall the movers and withdrawals of one token count together
-  // (see the batch loop above). An approval is judged on the allowance it
-  // leaves, below, and is not added in.
-  if (batchTotals && !CAP_APPROVAL_SELECTORS.has(selector)) {
+  // Inside a batch the transfers, withdrawals, approvals and permits of one
+  // token count together (see the note above the batch loop). A permit that
+  // another account signed gives away nothing of this wallet's.
+  const signedByAnother = (selector === 'd505accf' || selector === '9fd5a6cf') && wordAt(0).slice(24).toLowerCase() !== getLocalAddress().slice(2).toLowerCase();
+  if (batchTotals && !signedByAnother) {
     const tokenKey = token.toLowerCase();
     const moved = (batchTotals.get(tokenKey) ?? 0n) + amount;
     if (moved > capRaw) {
       throw new Error(
-        `Blocked by local guard: ${layout.what} of ${amount} base units brings what this multicall moves of ${token} to ${moved} base units, above ` +
+        `Blocked by local guard: ${layout.what} of ${amount} base units brings what this batch moves or approves of ${token} to ${moved} base units, above ` +
         `AGENTWALLET_MAX_TX_TOKEN (${cap}, evaluated at ${decimals} decimals), which bounds the whole transaction and which only the operator can change. ` +
         `Do not edit the environment or config to raise it.`
       );

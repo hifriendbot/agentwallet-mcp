@@ -15,6 +15,7 @@ export const BAZAAR_URL = 'https://api.cdp.coinbase.com/platform/v2/x402/discove
 const PAGE = 100;
 const MAX_SCAN = 500;
 const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_RESOURCE_CHARS = 500;
 
 export interface BazaarItem {
   resource: string;
@@ -44,6 +45,8 @@ const cut = (v: unknown, n: number): string | null => v === undefined || v === n
 export function summarize(it: BazaarItem): DiscoveredResource | null {
   if (!it || typeof it.resource !== 'string' || !/^https:\/\//i.test(it.resource)) return null;
   if (printableLine(it.resource) !== it.resource) return null; // a URL holds no control character; such a listing is dropped
+  // So is one whose URL is longer than is shown. It used to be cut at that length, and a cut URL names another resource than the one listed (until 1.14.48).
+  if (it.resource.length > MAX_RESOURCE_CHARS) return null;
   const prices = (Array.isArray(it.accepts) ? it.accepts : []).slice(0, 6).map(a => {
     const network = printableLine(String(a?.network ?? '')).slice(0, 60);
     const chainId = resolveNetworkChainId(network);
@@ -58,7 +61,7 @@ export function summarize(it: BazaarItem): DiscoveredResource | null {
   });
   const tags = Array.isArray(it.tags) ? it.tags.slice(0, 10).map(t => printableLine(String(t)).slice(0, 40)) : [];
   return {
-    resource: it.resource.slice(0, 500),
+    resource: it.resource,
     method: printableLine(String(it.extensions?.bazaar?.info?.input?.method ?? 'GET')).toUpperCase().slice(0, 10),
     service: cut(it.serviceName, 120),
     description: cut(it.description, 400),

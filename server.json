@@ -6,12 +6,12 @@
     "url": "https://github.com/hifriendbot/agentwallet-mcp",
     "source": "github"
   },
-  "version": "1.14.47",
+  "version": "1.14.48",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "agentwallet-mcp",
-      "version": "1.14.47",
+      "version": "1.14.48",
       "transport": {
         "type": "stdio"
       },
@@ -137,7 +137,7 @@
         },
         {
           "name": "AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS",
-          "description": "Local mode: 1 lets calldata the token cap cannot price reach a token contract (refused by default)",
+          "description": "Local mode: 1 lets through calls the token cap cannot price (refused by default while it is set)",
           "isRequired": false,
           "format": "string",
           "isSecret": false

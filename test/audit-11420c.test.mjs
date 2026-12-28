@@ -174,7 +174,7 @@ function encode([signature, path, secondPath], account, second = account) {
 const nameOf = (s) => s[0].slice(0, s[0].indexOf('('));
 
 const LISTED = ['8453:' + ROUTER];
-const allowWallet = policyEnv('g-allow', { version: 1, budget: { daily: '100' }, recipients: { allow: [WALLET] }, contracts: { allow: LISTED } }, base);
+const allowWallet = policyEnv('g-allow', { version: 1, budget: { daily: '100' }, unpriced_spends: 'allow', recipients: { allow: [WALLET] }, contracts: { allow: LISTED } }, base);
 const allowBoth = policyEnv('g-both', { version: 1, budget: { daily: '100' }, recipients: { allow: [WALLET, ROUTER] }, contracts: { allow: LISTED } }, base);
 const denyStranger = policyEnv('g-deny', { version: 1, recipients: { deny: [STRANGER] }, contracts: { allow: LISTED } }, base);
 

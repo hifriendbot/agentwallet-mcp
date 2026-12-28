@@ -65,7 +65,7 @@ import {
 import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain, wrapsCallTo } from './local-wallet.js';
 import { WRAPPED_NATIVE, wrappedNativeAddress, coinHasToken } from './wrapped-native.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
-import { assertOwnBytes, aggregatedCalls, isAggregate, AGGREGATE_MAX_CALLS, DelegateEntryError, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
+import { assertOwnBytes, aggregatedCalls, batchPrecompileCalls, isBatchPrecompile, isAggregate, AGGREGATE_MAX_CALLS, DelegateEntryError, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
 import {
   buildUptoAuthorization, uptoPayload, permit2AllowanceCalldata, permit2ApproveCalldata, decodeUint, permit2Address,
   facilitatorAddressOf, X402_UPTO_PERMIT2_PROXY,
@@ -387,13 +387,17 @@ const PERMIT2_APPROVE_SELECTOR = '87517c45';
    set, or with an amount in the unlimited range, the allowance that results
    is the standing one that is refused by default when it is asked for on its
    own. `assetIndex` is the word that names the token; the V2 routers name the
-   two sides of the pair and never the pool token the permit is for. */
-const EMBEDDED_PERMITS: Record<string, { what: string; amountIndex: number; maxIndex?: number; assetIndex?: number; always?: true }> = {
+   two sides of the pair and never the pool token the permit is for. The short
+   forms of the Aave L2 pools (1.14.48) pack a number for the token in the low
+   16 bits of the word and a 128-bit amount above it, all ones for no limit. */
+const EMBEDDED_PERMITS: Record<string, { what: string; amountIndex: number; maxIndex?: number; assetIndex?: number; packed?: true; always?: true }> = {
   '2195995c': { what: 'V2 router removeLiquidityWithPermit', amountIndex: 2, maxIndex: 7 },
   ded9382a: { what: 'V2 router removeLiquidityETHWithPermit', amountIndex: 1, maxIndex: 6 },
   '5b0d5984': { what: 'V2 router removeLiquidityETHWithPermit (fee on transfer)', amountIndex: 1, maxIndex: 6 },
   '02c205f0': { what: 'Aave supplyWithPermit', amountIndex: 1, assetIndex: 0 },
   ee3e210b: { what: 'Aave repayWithPermit', amountIndex: 1, assetIndex: 0 },
+  '680dd47c': { what: 'Aave L2 pool supplyWithPermit', amountIndex: 0, packed: true },
+  '94b576de': { what: 'Aave L2 pool repayWithPermit', amountIndex: 0, packed: true },
   // The Uniswap periphery's own: the caller's permit in favor of the router.
   // The two "allowed" ones take a DAI-style permit, which has no amount.
   f3995c67: { what: 'Uniswap selfPermit', amountIndex: 1, assetIndex: 0 },
@@ -723,11 +727,13 @@ function accountsNamedBy(call: string, to: string): Array<{ account: string; wha
  * The calls a multicall or an aggregator call wraps, each with the contract
  * it goes to, or null when the calldata is neither. A multicall runs its list
  * on the called contract; an aggregator (1.14.42, see aggregate.ts) names a
- * target for each. Throws when the calldata cannot be decoded.
+ * target for each, and so does the Batch precompile (1.14.48), which runs its
+ * list as the wallet. Throws when the calldata cannot be decoded.
  */
 function wrappedCalls(data: string, to: string): Array<{ to: string; data: string; value?: bigint }> | null {
   if (!/^0x[0-9a-fA-F]{8}/.test(data)) return null;
   if (isAggregate(data)) return aggregatedCalls(data);
+  if (isBatchPrecompile(to, data)) return batchPrecompileCalls(to, data);
   const shape = MULTICALL_SHAPES[data.slice(2, 10).toLowerCase()];
   if (!shape) return null;
   const decoded = decodeAbiParameters(shape, ('0x' + data.slice(10)) as `0x${string}`) as readonly unknown[];
@@ -745,8 +751,9 @@ const isPlainAggregate = (data: string, to: string): boolean => isAggregate(data
 /** wrappedCalls() for a policy: refuses what cannot be decoded and what the policy would have priced on its own. */
 function multicallCalls(data: string, to: string, chainId: number): Array<{ to: string; data: string; value?: bigint }> | null {
   const aggregate = isAggregate(data);
-  const name = aggregate ? 'aggregate call' : 'multicall';
-  const most = aggregate ? AGGREGATE_MAX_CALLS : MULTICALL_MAX_CALLS;
+  const precompile = isBatchPrecompile(to, data);
+  const name = aggregate ? 'aggregate call' : precompile ? 'Batch precompile call' : 'multicall';
+  const most = aggregate || precompile ? AGGREGATE_MAX_CALLS : MULTICALL_MAX_CALLS;
   let calls: Array<{ to: string; data: string; value?: bigint }> | null;
   try {
     calls = wrappedCalls(data, to);
@@ -756,13 +763,16 @@ function multicallCalls(data: string, to: string, chainId: number): Array<{ to: 
   }
   if (!calls) return null;
   if (calls.length > most) throw new Error(`policy: the ${name} sent to ${to} wraps ${calls.length} calls, more than the ${most} the policy will read; refused. Nothing was signed.`);
-  for (const { to: target, data: c } of calls) {
-    // An aggregator says which contract each call goes to, so a withdraw() there is an unwrap only at the wrapped coin.
-    const wrapped = !aggregate || target.toLowerCase() === wrappedNativeAddress(chainId);
+  for (const { to: target, data: c, value: passed } of calls) {
+    // The precompile sends the coin out of the wallet's balance, with nothing on the transaction itself that a budget could count.
+    if (precompile && passed) throw new Error(`policy: the ${name} sent to ${to} pays ${passed} wei of the chain's coin to ${target} out of the wallet, which the policy counts only when it is sent on its own; refused rather than passed uncounted inside a batch. Send that call as its own transaction. Nothing was signed.`);
+    if (isBatchPrecompile(target, c)) throw new Error(`policy: the ${name} sent to ${to} wraps a Batch precompile call; refused rather than passed unread. Nothing was signed.`);
+    // An aggregator and the precompile say which contract each call goes to, so a withdraw() there is an unwrap only at the wrapped coin.
+    const wrapped = !(aggregate || precompile) || target.toLowerCase() === wrappedNativeAddress(chainId);
     const s = c.slice(2, 10).toLowerCase();
     if (aggregate && ERC3009_RECEIVE_SELECTORS.has(s)) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there pays the aggregator out of the signer's balance; refused rather than passed uncounted inside a batch. Nothing was signed.`);
     // Wrapped in a multicall it is sent by the contract called, which is then the payee, unless that contract is the token itself (1.14.43).
-    if (!aggregate && ERC3009_RECEIVE_SELECTORS.has(s) && lookupTrustedDecimals(chainId, to) === null) throw new Error(`policy: the multicall sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there can pay the contract called out of the signer's balance; refused rather than passed uncounted inside a batch. Send that call as its own transaction, or the operator can pin the token in AGENTWALLET_TOKEN_DECIMALS. Nothing was signed.`);
+    if (!aggregate && ERC3009_RECEIVE_SELECTORS.has(s) && lookupTrustedDecimals(chainId, target) === null) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there can pay the contract called out of the signer's balance; refused rather than passed uncounted inside a batch. Send that call as its own transaction, or the operator can pin the token in AGENTWALLET_TOKEN_DECIMALS. Nothing was signed.`);
     const priced = SPEND_LAYOUTS[s]?.what ?? (EMBEDDED_PERMITS[s]?.assetIndex !== undefined ? EMBEDDED_PERMITS[s].what
       : wrapsCalls(s) ? 'another multicall' : wrapped && WRAPPED_NATIVE_SELECTORS.has(s) && c.length >= 10 ? 'a wrapped-native deposit or withdrawal' : null);
     if (c.length >= 10 && priced) throw new Error(
@@ -775,11 +785,18 @@ function multicallCalls(data: string, to: string, chainId: number): Array<{ to: 
 const UNBOUNDED_APPROVAL = 1n << 128n;
 const UINT256_MAX = (1n << 256n) - 1n;
 
+/** The words for the token of a carried permit that the call does not name. */
+const unnamedPermitToken = (layout: { packed?: true }): string => layout.packed ? 'a token given only by its number in the pool' : 'the pool token';
+/** Does the policy refuse a spend no dollar limit can price, with no host to ask about? */
+const unpricedRefusedHere = (): boolean => Boolean(POLICY.path) && unpricedRule(POL()) === 'refuse' && (Boolean(POL().budget) || unpricedRefusedByWord(POL()));
+
 /** Refuses a protocol call whose own permit leaves an unlimited allowance to the contract called (1.14.42; see EMBEDDED_PERMITS). A short word refuses too. */
 function assertNoUnlimitedEmbeddedPermit(call: string, to: string): void {
   const layout = /^0x[0-9a-fA-F]{8}/.test(call) ? EMBEDDED_PERMITS[call.slice(2, 10).toLowerCase()] : undefined;
   if (!layout) return;
-  const lift = POLICY.path ? '' : ' Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy).';
+  // The token cap refuses the forms it cannot price as well, and has a setting of its own (1.14.48).
+  const capped = anyLocalMode() && Boolean((process.env.AGENTWALLET_MAX_TX_TOKEN || '').trim()) && (layout.always || layout.assetIndex === undefined);
+  const lift = POLICY.path ? '' : ` Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1${capped ? ', and AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1 as well while AGENTWALLET_MAX_TX_TOKEN is set' : ''}, never under a spend policy).`;
   const wordAt = (i: number): bigint => {
     const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
     if (w.length !== 64) throw new Error(`calldata for ${layout.what} sent to ${to} is truncated (word ${i} has ${w.length / 2} bytes, expected 32); refused rather than passed with the permit it carries unread.${lift} Nothing was signed.`);
@@ -787,9 +804,11 @@ function assertNoUnlimitedEmbeddedPermit(call: string, to: string): void {
   };
   const byFlag = layout.maxIndex !== undefined && wordAt(layout.maxIndex) !== 0n;
   const word = wordAt(layout.amountIndex);
-  if (!byFlag && !layout.always && word < UNBOUNDED_APPROVAL) return;
-  throw new Error(`${layout.what} sent to ${to} carries a permit for an unlimited approval of ${layout.assetIndex === undefined ? 'the pool token' : '0x' + call.slice(10 + layout.assetIndex * 64 + 24, 10 + (layout.assetIndex + 1) * 64)} to that contract${byFlag ? ' (approveMax is set)' : ''}, a standing grant over the whole balance; refused. ` +
-    `${byFlag ? 'Send it with approveMax false, so the permit is for the amount withdrawn.' : layout.always ? 'Approve an exact amount instead.' : 'Name the exact amount instead.'}${lift} Nothing was signed.`);
+  if (!byFlag && !layout.always && (layout.packed ? ((word >> 16n) & (UNBOUNDED_APPROVAL - 1n)) !== UNBOUNDED_APPROVAL - 1n : word < UNBOUNDED_APPROVAL)) return;
+  const exact = capped || (unpricedRefusedHere() && (layout.always || layout.assetIndex === undefined))
+    ? `Approve the token for the exact amount and send the call without the permit${unpricedRefusedHere() ? ' (for a token the policy cannot price, it has to allow unpriced spends)' : ''}.` : undefined;
+  throw new Error(`${layout.what} sent to ${to} carries a permit for an unlimited approval of ${layout.assetIndex === undefined ? unnamedPermitToken(layout) : '0x' + call.slice(10 + layout.assetIndex * 64 + 24, 10 + (layout.assetIndex + 1) * 64)} to that contract${byFlag ? ' (approveMax is set)' : ''}, a standing grant over the whole balance; refused. ` +
+    `${exact ?? (byFlag ? 'Send it with approveMax false, so the permit is for the amount withdrawn.' : layout.always ? 'Approve an exact amount instead.' : 'Name the exact amount instead.')}${lift} Nothing was signed.`);
 }
 
 /**
@@ -811,6 +830,8 @@ function assertNoUnlimitedEmbeddedPermit(call: string, to: string): void {
  * plain approval inside it grants nothing of the wallet's and passes; a
  * permit does, since it carries the wallet's signature. That is taken for
  * granted of Multicall3 alone: another aggregator may act for its caller.
+ * The Batch precompile always does: what it runs is read as the wallet's own
+ * (1.14.48).
  */
 function unlimitedGrantInMulticall(data: string, to: string, chainId: number, depth = 0, byAggregator = isPlainAggregate(data, to)): DescribedSend | null {
   const optIn = 'Only the operator can allow unlimited approvals (AGENTWALLET_ALLOW_UNLIMITED_APPROVAL=1, never under a spend policy), which also lets a batch through unread. Nothing was signed.';
@@ -822,13 +843,13 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
     throw new Error(`the multicall sent to ${to} could not be decoded into the calls it wraps, so an unlimited approval inside it cannot be ruled out; refused rather than passed unread. ${optIn}`);
   }
   if (!calls) return null;
-  const most = isAggregate(data) ? AGGREGATE_MAX_CALLS : MULTICALL_MAX_CALLS;
+  const most = isAggregate(data) || isBatchPrecompile(to, data) ? AGGREGATE_MAX_CALLS : MULTICALL_MAX_CALLS;
   if (calls.length > most) throw new Error(`the multicall sent to ${to} wraps ${calls.length} calls, more than the ${most} that are read for an unlimited approval; refused. ${optIn}`);
   for (const { to: target, data: call } of calls) {
     if (!/^0x[0-9a-fA-F]{8}/.test(call)) continue;
     const isPermit2 = target.toLowerCase() === permit2Address(chainId).toLowerCase();
     const s = call.slice(2, 10).toLowerCase();
-    if (wrapsCalls(s)) {
+    if (wrapsCalls(s) || isBatchPrecompile(target, call)) {
       if (depth > 0) throw new Error(`the multicall sent to ${to} wraps a multicall that wraps another, so an unlimited approval inside it cannot be ruled out; refused rather than read to any depth. ${optIn}`);
       const inner = unlimitedGrantInMulticall(call, target, chainId, depth + 1, byAggregator || isPlainAggregate(call, target));
       if (inner) return inner;
@@ -1174,6 +1195,15 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     for (const { to: target, data: call, value: passed } of wrapped ?? [{ to, data, value: 0n }]) {
       // The coin an aggregator passes on is paid to that target, not to the aggregator (1.14.42).
       if (passed) credits.push({ account: target.toLowerCase(), what: 'the aggregate call', role: 'recipient of native value a wrapped call carries' });
+      // The precompile runs each call as the wallet, so each contract it calls
+      // is asked about as it is when the wallet calls it (1.14.48). Until then
+      // listing the precompile opened every contract on the chain.
+      if (wrapped && call !== '0x' && isBatchPrecompile(to, data)) {
+        const u = unknownCallAllowed(POL(), chainId, target, call.slice(0, 10).toLowerCase());
+        if (!u.ok) throw new Error(`${u.reason} (This call is one of ${wrapped.length} in a Batch precompile call.) Nothing was signed.`);
+      }
+      // With no calldata it is a plain send of nothing, which the recipient lists judge when it is made alone.
+      if (wrapped && call === '0x' && isBatchPrecompile(to, data)) credits.push({ account: target.toLowerCase(), what: 'the Batch precompile call', role: 'account a wrapped call without data goes to' });
       const grant = unlimitedPermit2Grant(call, target); // a batch permit inside a listed contract's multicall (1.14.40)
       if (grant) return grant;
       assertNoUnlimitedEmbeddedPermit(call, target);
@@ -1191,6 +1221,18 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
         `policy: the call to ${to} ${wrapped ? 'wraps' : 'is'} Permit2 ${PERMIT2_OTHER[mover]} (selector 0x${mover}), which moves tokens in a shape the policy cannot count; ` +
         `refused rather than treated as a plain contract call. Nothing was signed.`
       );
+      // A V2 or Aave L2 call that brings a permit of a token it does not name
+      // stands in for the approval of it, and there is no token to price or
+      // record. Where an unpriced approval is refused, so is this (1.14.48).
+      const carriedPermit = EMBEDDED_PERMITS[mover];
+      if (carriedPermit && carriedPermit.assetIndex === undefined && unpricedRefusedHere()) throw new Error(
+        `policy: ${carriedPermit.what} sent to ${target} carries a permit of ${unnamedPermitToken(carriedPermit)}, which no dollar limit can price because the call does not name it; refused, as an unpriced approval is (set unpriced_spends to "allow" in the policy to let such spends through). Nothing was signed.`
+      );
+      // The pool is the spender of the permit in the short Aave forms, and the token is known to it alone.
+      if (carriedPermit?.packed) {
+        credits.push({ account: target.toLowerCase(), what: carriedPermit.what, role: 'spender of the permit it carries' });
+        if (POL().assets?.allow) moves.push({ asset: target.toLowerCase(), what: carriedPermit.what, unnamed: true });
+      }
       credits.push(...accountsNamedBy(call, target));
       // The token the call moves is read only where a list will be asked about it (1.14.35).
       if (POL().assets?.allow) moves.push(...assetsMovedBy(call, target));
@@ -2879,7 +2921,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.47',
+    version: '1.14.48',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()

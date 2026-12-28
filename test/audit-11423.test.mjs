@@ -572,7 +572,7 @@ try {
 
   console.log('\nT. Inside one multicall the cap bounds what is moved of each token in total\n');
 
-  const TOTAL = /brings what this multicall moves of 0x[0-9a-f]{40} to \d+ base units, above AGENTWALLET_MAX_TX_TOKEN .*wrapped in a multicall/i;
+  const TOTAL = /brings what this batch moves or approves of 0x[0-9a-f]{40} to \d+ base units, above AGENTWALLET_MAX_TX_TOKEN .*wrapped in a multicall/i;
   await check('control: one pool withdrawal over the cap is refused alone and inside a batch, and one at the cap passes', async () => {
     assert.match((await send(POOL, poolWithdraw(USDC, 2n * CAP))).message, /Aave withdrawal of 2000000 base units exceeds AGENTWALLET_MAX_TX_TOKEN/);
     assert.match((await send(POOL, mc([poolWithdraw(USDC, 2n * CAP)]))).message, /Aave withdrawal of 2000000 base units exceeds AGENTWALLET_MAX_TX_TOKEN/);
@@ -607,11 +607,13 @@ try {
       assert.equal(two.sent, false, two.message);
       const exact = await send(token, mc([transfer(500000n), transfer(500000n, ATTACKER)]));
       assert.equal(exact.sent, true, exact.message);
-      // approvals are judged on the allowance each leaves, not added to what the batch moves
-      const approvals = await send(nextToken(), mc([approve(CAP, SPENDER), approve(CAP, OTHER), transfer(CAP)]));
-      assert.equal(approvals.sent, true, approvals.message);
+      // approvals count with what the batch moves (1.14.48)
+      const approvals = await send(nextToken(), mc([approve(CAP, SPENDER), approve(CAP, OTHER)]));
+      assert.match(approvals.message, TOTAL);
+      const mixed = await send(nextToken(), mc([approve(400000n, SPENDER), approve(400000n, OTHER), transfer(200000n)]));
+      assert.equal(mixed.sent, true, mixed.message);
       const increases = await send(nextToken(), mc([inc(CAP), inc(CAP)]));
-      assert.match(increases.message, /standing allowance of 2000000 /);
+      assert.match(increases.message, TOTAL);
     } finally { delete process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS; }
   });
 } finally {

@@ -78,6 +78,32 @@ export function assertOwnBytes(calls: ReadonlyArray<{ data: string }>, carrier: 
   if (total > carrier.length) throw new Error('the wrapped calls share their bytes');
 }
 
+/**
+ * The Batch precompile of the Moonbeam family and of other chains built on
+ * the same framework, known by its functions at a precompile address. It runs
+ * its list as the account that called it, so sent by the wallet every entry
+ * is the wallet's own call: unlike an aggregator, it approves and transfers
+ * for the wallet.
+ */
+const PRECOMPILE_ADDRESS = /^0x0{36}[0-9a-f]{4}$/;
+const BATCH_PRECOMPILE_SELECTORS: ReadonlySet<string> = new Set(['79df4b9c', 'cf0491c7', '96e292b8']); // batchSome, batchSomeUntilFailure, batchAll, each (address[],uint256[],bytes[],uint64[])
+export function isBatchPrecompile(to: string, data: string): boolean {
+  return PRECOMPILE_ADDRESS.test(to.toLowerCase()) && /^0x[0-9a-fA-F]{8}/.test(data) && BATCH_PRECOMPILE_SELECTORS.has(data.slice(2, 10).toLowerCase());
+}
+
+/**
+ * The calls a Batch precompile call runs, or null when the call is not one
+ * (1.14.48). There is one call for each target; a value or calldata the lists
+ * leave out is 0 or empty. Throws when it cannot be decoded.
+ */
+export function batchPrecompileCalls(to: string, data: string): AggregatedCall[] | null {
+  if (!isBatchPrecompile(to, data)) return null;
+  const [targets, values, datas] = decodeAbiParameters([{ type: 'address[]' }, { type: 'uint256[]' }, { type: 'bytes[]' }, { type: 'uint64[]' }], ('0x' + data.slice(10)) as `0x${string}`);
+  const calls = targets.map((t, i) => ({ to: t as string, data: (datas[i] ?? '0x') as string, value: values[i] ?? 0n }));
+  assertOwnBytes(calls, data);
+  return calls;
+}
+
 /** Is this calldata an aggregator call, by its selector? */
 export function isAggregate(data: string): boolean {
   const s = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(2, 10).toLowerCase() : '';

@@ -194,7 +194,7 @@ console.log('\nA. The increases of one batch, asked again with the nonce in hand
   await check('control: increases for two spenders are not added to each other', () => went(r.out[0]));
   const dry = (...calls) => ({ name: 'simulate_transaction', arguments: { ...batch(...calls).arguments } });
   r = await run('dry', 1, [dry(inc(10), inc(10)), dry(inc(5), inc(5)), batch(inc(5), inc(5))], { env, node: { decimals: 0, allowance: 0n } });
-  await check('the dry run adds up the increases of one batch as the send does, and leaves nothing behind for the send', () => { assert.equal(json(r.out[0])?.ok, false, r.out[0].slice(0, 300)); assert.match(r.out[0], /standing allowance of 20/); assert.equal(json(r.out[1])?.guards?.token_cap, 'ok', r.out[1].slice(0, 300)); went(r.out[2]); });
+  await check('the dry run adds up the increases of one batch as the send does, and leaves nothing behind for the send', () => { assert.equal(json(r.out[0])?.ok, false, r.out[0].slice(0, 300)); assert.match(r.out[0], /to 20 base units, above AGENTWALLET_MAX_TX_TOKEN/); assert.equal(json(r.out[1])?.guards?.token_cap, 'ok', r.out[1].slice(0, 300)); went(r.out[2]); });
   r = await run('next', 1, [call(1, TOKEN, inc(5)), call(1, TOKEN, inc(5))], { env, node: { decimals: 0, allowance: 0n, allowanceLater: 1n } });
   await check('an increase starts from what the one before it will leave once the allowance has grown', () => { went(r.out[0]); refused(r.out[1], /standing allowance of 11 base units/); });
   r = await run('alone', 1, [call(1, TOKEN, inc(10))], { env, node: { decimals: 0, allowance: 0n, allowanceLater: 1n } });
