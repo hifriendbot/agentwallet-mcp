@@ -13,6 +13,7 @@
  */
 const MARK = Symbol.for('agentwallet.maybeLive');
 const TX = Symbol.for('agentwallet.maybeLiveTx');
+const REPORT = Symbol.for('agentwallet.maybeLiveReport');
 
 /**
  * Mark `err` as thrown after the transaction may have gone out. Returns it.
@@ -20,10 +21,14 @@ const TX = Symbol.for('agentwallet.maybeLiveTx');
  * (1.14.39): the signer that built it, or a host that named it beside its
  * error. pay_x402 keeps it as the receipt of the payment, so an identical
  * call sends that receipt again instead of a second transfer.
+ * `report` is what the node said became of it ("it failed on chain"), when it
+ * said so (1.14.49). It is one node's word: it changes what the agent is told,
+ * never whether the spend is counted.
  */
-export function markMaybeLive<T extends object>(err: T, tx?: string | null): T {
+export function markMaybeLive<T extends object>(err: T, tx?: string | null, report?: string | null): T {
   (err as unknown as Record<symbol, unknown>)[MARK] = true;
   if (typeof tx === 'string' && tx !== '') (err as unknown as Record<symbol, unknown>)[TX] = tx;
+  if (typeof report === 'string' && report !== '') (err as unknown as Record<symbol, unknown>)[REPORT] = report;
   return err;
 }
 
@@ -34,14 +39,21 @@ export function maybeLiveTx(err: unknown): string | null {
   return typeof tx === 'string' && tx !== '' ? tx : null;
 }
 
+/** What the node reported became of that transaction, or null when it reported nothing. */
+export function maybeLiveReport(err: unknown): string | null {
+  if (!isMaybeLive(err)) return null;
+  const report = (err as Record<symbol, unknown>)[REPORT];
+  return typeof report === 'string' && report !== '' ? report : null;
+}
+
 /** Was this error thrown after the transaction may have gone out? */
 export function isMaybeLive(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as Record<symbol, unknown>)[MARK] === true;
 }
 
-/** Copy the marker, and the transaction it names, from `from` onto `to` (for errors re-thrown with a redacted message). */
+/** Copy the marker, the transaction it names and what was reported about it, from `from` onto `to` (for errors re-thrown with a redacted message). */
 export function carryMaybeLive<T extends object>(from: unknown, to: T): T {
-  return isMaybeLive(from) ? markMaybeLive(to, maybeLiveTx(from)) : to;
+  return isMaybeLive(from) ? markMaybeLive(to, maybeLiveTx(from), maybeLiveReport(from)) : to;
 }
 
 /**

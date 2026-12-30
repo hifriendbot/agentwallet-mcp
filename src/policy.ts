@@ -17,6 +17,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
 import { canonicalizeHost } from './ssrf-guard.js';
+import { looksLikeKey } from './keyfile.js';
 
 /** The chain ids this server gives the Solana clusters. An address there is base58; on every other chain it is 0x hex. */
 const SOLANA_CHAINS = new Set([900, 901, 902]);
@@ -301,14 +302,26 @@ export function parsePolicy(text: string): Policy {
   return p;
 }
 
+/**
+ * A key written into a setting that takes a path is refused without being
+ * shown (1.14.49). As the ledger's path it did not even fail: a file with the
+ * key for its name was created, and spend_policy reported it to the agent.
+ */
+function refuseKeyAsPath(setting: string, value: string | undefined): void {
+  if (value && looksLikeKey(value)) throw new Error(`${setting} takes the path of a file, and what it holds looks like a private key. The value is not shown. Put the path there, and the key in AGENTWALLET_PRIVATE_KEY or AGENTWALLET_SOLANA_KEY.`);
+}
+
 /** Load the policy named by AGENTWALLET_POLICY (none set: EMPTY). The ledger path comes from AGENTWALLET_LEDGER, then the policy, then a default next to the policy when a budget needs one. It is always absolute, so what is reported names one file (1.14.46). */
 export function loadPolicy(env: NodeJS.ProcessEnv = process.env): LoadedPolicy {
   const file = (env.AGENTWALLET_POLICY || '').trim();
   const ledgerEnv = (env.AGENTWALLET_LEDGER || '').trim();
+  refuseKeyAsPath('AGENTWALLET_POLICY', file);
+  refuseKeyAsPath('AGENTWALLET_LEDGER', ledgerEnv);
   if (!file) return { ...EMPTY, ledgerPath: ledgerEnv ? resolve(ledgerEnv) : null };
   let text: string;
   try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`AGENTWALLET_POLICY: could not read ${file}: ${(e as Error).message}`); }
   const policy = parsePolicy(text);
+  refuseKeyAsPath('policy field ledger', policy.ledger);
   const hash = createHash('sha256').update(text).digest('hex');
   // The ledger lives beside the policy file. dirname() gives '.' for a bare
   // filename; a hand-rolled strip-after-last-slash left the filename itself as

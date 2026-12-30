@@ -79,7 +79,7 @@ console.log('\nS. The SSRF guard refuses the rest of the special-purpose space\n
 await check('control: what was private before 1.14.29 still is, and public addresses are still public', () => {
   for (const a of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '198.18.0.1', '192.0.0.8', '::1', 'fe80::1', '2001:db8::1', '2001::1', '2600::5efe:7f00:1']) assert.equal(isPrivateAddress(a), true, a);
   for (const a of ['8.8.8.8', '1.1.1.1', '192.0.1.1', '192.0.3.1', '192.88.98.1', '192.88.100.1', '198.51.99.1', '198.51.101.1', '203.0.112.1', '203.0.114.1',
-    '2606:4700:4700::1111', '2001:4860:4860::8888', '2a00:1450:4001::1', '100:0:0:1::1', '2001:2:1::1', '2001:4::1', '2001:1f::1', '2001:30::1', '3fff:1000::1', '3ffe::1', '5f01::1', '5eff::1']) {
+    '2606:4700:4700::1111', '2001:4860:4860::8888', '2a00:1450:4001::1', '2001:200::1', '3fff:1000::1', '3ffe::1']) { // the unassigned neighbours that stood here are refused since 1.14.49
     assert.equal(isPrivateAddress(a), false, a);
   }
 });

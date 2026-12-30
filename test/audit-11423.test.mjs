@@ -223,7 +223,7 @@ const approveSmall = enc('approve', [OTHER, 1000n]);
 const daiPermit = '0x8fcbaf0c' + addr(WALLET) + addr(ATTACKER) + word(0) + word(9999999999n) + word(1) + word(27) + '11'.repeat(32) + '22'.repeat(32);
 const operator777 = enc('authorizeOperator', [ATTACKER]);
 const operator6909 = enc('setOperator', [ATTACKER, true]);
-const permit2Approve = '0x87517c45' + addr(TOKEN) + addr(ATTACKER) + word((1n << 160n) - 1n) + word(9999999999n); // Permit2.approve, here aimed at a contract that is not Permit2
+const permit2Approve = '0x87517c45' + addr(TOKEN) + addr(ATTACKER) + word((1n << 128n) - 1n) + word(9999999999n); // Permit2.approve for the last bounded amount, here aimed at a contract that is not Permit2 (an unlimited one there is refused since 1.14.49)
 const redeem = enc('redeem', [5n, ATTACKER, WALLET]);
 const swap = '0x12345678' + addr(OTHER) + word(7);
 
@@ -246,7 +246,7 @@ const passingBatches = [
   ['a redemption, as in audit-11420', MANAGER, mc([redeem])],
   ['an empty batch', MANAGER, mc([])],
   ['a bounded batch one level down', MANAGER, mc([mc([redeem])])],
-  ['the Permit2 approve selector at a contract that is not Permit2', MANAGER, mc([permit2Approve])],
+  ['a bounded Permit2 approve at a contract that is not Permit2', MANAGER, mc([permit2Approve])],
 ];
 const tooDeep = mc([mc([mc([])])]);
 const undecodable = '0xac9650d8' + word(32) + word(5) + word(0);
@@ -391,7 +391,7 @@ const sentValue = (from) => raws.slice(from).filter((t) => t.to === ATTACKER.toL
 
 const aQuotes = await session(abovePolicy('a-quotes'), [
   quote(price('native', ETH_045, 'q1')), quote(price('usdc', '400000', 'q2')), quote(price('usdc', '600000', 'q3')),
-], { preload: true });
+], { preload: true, elicit: () => ({ action: 'cancel' }) }); // the client can ask: one that cannot is quoted a refusal (1.14.49)
 await check('quote_x402: 0.45 ETH under approval.above 0.50 will be put to the human, and says the threshold is in dollars', () => {
   const q = json(aQuotes.out[0]);
   assert.ok(q, aQuotes.out[0] + aQuotes.stderr);

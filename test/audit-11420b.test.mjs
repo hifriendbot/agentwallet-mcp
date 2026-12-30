@@ -102,7 +102,7 @@ check('Teredo addresses that carry loopback, link-local and RFC 1918 IPv4 addres
   }
 });
 check('controls: neighbouring public prefixes stay public, the forms already covered stay private', () => {
-  for (const a of ['2001:4860:4860::8888', '2001:1::1', '2606:4700:4700::1111', '8.8.8.8', '::ffff:8.8.8.8']) assert.equal(isPrivateAddress(a), false, a);
+  for (const a of ['2001:4860:4860::8888', '2001:200::1', '2606:4700:4700::1111', '8.8.8.8', '::ffff:8.8.8.8']) assert.equal(isPrivateAddress(a), false, a);
   for (const a of ['2001:db8::1', '2002:7f00:1::', '64:ff9b::7f00:1', '::ffff:127.0.0.1', '127.0.0.1', '169.254.169.254']) assert.equal(isPrivateAddress(a), true, a);
 });
 

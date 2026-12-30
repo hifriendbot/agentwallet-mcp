@@ -16,7 +16,7 @@
  * configured refuses every spend until the operator looks at the file, and a
  * file that no longer holds what this process wrote is refused the same way.
  */
-import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, utimesSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, fstatSync, utimesSync, realpathSync, readSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { printableText, printableJson } from './text.js';
 import { warnIfReadableByOthers } from './keyfile.js';
@@ -82,6 +82,39 @@ function lockToken(): string { return `${process.pid} ${randomBytes(8).toString(
 function lockIdentity(lockPath: string): { mtimeMs: number; line: string } | null {
   try { return { mtimeMs: statSync(lockPath).mtimeMs, line: readFileSync(lockPath, 'utf8').split(/\r?\n/)[0] }; } catch { return null; }
 }
+/**
+ * The lock file of a ledger: beside the file its path leads to, so that a
+ * server given a symbolic link to the ledger, or on Windows a short name for
+ * it, takes the same lock as one given the file's own name. Until 1.14.49 the
+ * lock stood beside the name each server was given, and two names were two
+ * locks. The system's own resolution is asked first, because it alone knows
+ * short names; some Windows volumes cannot answer it. null when the file is
+ * not there to be followed.
+ */
+function lockPathOf(path: string): string | null {
+  for (const real of [realpathSync.native, realpathSync]) {
+    try { return real(path) + '.lock'; } catch { /* the next one, then null */ }
+  }
+  return null;
+}
+const warnedLinks = new Set<string>();
+/**
+ * One line on stderr when the ledger has a second hard link. Nothing leads
+ * from one hard link to the other, so servers given different ones take
+ * different locks. It is a warning and not a refusal: backup tools and
+ * container images make hard links where only one server runs, and a spend
+ * whose line does not follow the last one is refused anyway (assertNextLine).
+ */
+function warnIfHardLinked(path: string): void {
+  if (warnedLinks.has(path)) return;
+  try {
+    const names = statSync(path).nlink;
+    if (names > 1) {
+      warnedLinks.add(path);
+      console.error(`AgentWallet MCP: warning, the spend ledger ${path} has ${names} names on disk (hard links). Servers that open it under different names do not wait for each other: when two spend at the same moment, only one can go through, and the ledger then refuses every spend until it is repaired. Give every server the same path. If the other name is a backup, make it a copy.`);
+    }
+  } catch { /* reported by the read that follows */ }
+}
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
 function sleepSync(ms: number): void { Atomics.wait(sleeper, 0, 0, ms); }
 
@@ -146,6 +179,10 @@ export class Ledger {
   integrity: string | null = null;
   private webhook: { url: string; secret: string } | null = null;
   private lockWaitMs = LOCK_WAIT_MS;
+  /** Where the lock was last found to belong (see lockPathOf). */
+  private lockPath = '';
+  /** Length in bytes of the file as last read: where the next line has to start. */
+  private bytes = 0;
   /** The lock a write in progress took: its file and the token written into it. null between writes. */
   private held: { lockPath: string; token: string } | null = null;
 
@@ -162,6 +199,7 @@ export class Ledger {
       // told when other users can read it (1.14.38). The mode is not changed
       // here: several processes may share the file on purpose.
       else warnIfReadableByOthers(path, 'the spend ledger');
+      warnIfHardLinked(path);
       this.sync();
     }
   }
@@ -174,13 +212,15 @@ export class Ledger {
   private sync(locked = false): void {
     if (!this.path) return;
     if (!existsSync(this.path)) { this.integrity = `the file was removed while this process was running (it held seq ${this.seq})`; return; }
-    const text = readFileSync(this.path, 'utf8');
+    const raw = readFileSync(this.path);
+    const text = raw.toString('utf8');
     const c = parseChain(text);
     const n = this.entries.length;
     if (c.entries.length < n || (n > 0 && c.entries[n - 1].hash !== this.last)) {
       this.integrity = c.integrity && c.entries.length < n ? c.integrity : `the file was rewritten underneath this process (it held seq ${this.seq} ending ${this.last.slice(0, 12)}, the file now ends at seq ${c.seq})`;
       return;
     }
+    this.bytes = raw.length;
     this.entries = c.entries;
     this.seq = c.seq;
     this.last = c.last;
@@ -206,9 +246,11 @@ export class Ledger {
    */
   private lock(): () => void {
     if (!this.path) return () => {};
-    const lockPath = this.path + '.lock';
+    // Asked on every write: the path may have become a link since the last one.
+    const lockPath = this.lockPath = lockPathOf(this.path) ?? (this.lockPath || this.path + '.lock');
     const token = lockToken();
     const deadline = Date.now() + this.lockWaitMs;
+    let deniedAt = 0;
     for (;;) {
       try {
         const fd = openSync(lockPath, 'wx', 0o600);
@@ -221,7 +263,17 @@ export class Ledger {
           try { unlinkSync(lockPath); } catch { /* already gone */ }
         };
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        const code = (e as NodeJS.ErrnoException).code;
+        // On Windows a lock file that another process is just removing answers
+        // EPERM until its last handle closes. Nothing was created, so asking
+        // again is safe; a folder that really refuses is reported after a second.
+        if (process.platform === 'win32' && code === 'EPERM') {
+          deniedAt ||= Date.now();
+          if (Date.now() - deniedAt < 1000 && Date.now() < deadline) { sleepSync(5); continue; }
+        } else deniedAt = 0;
+        // A link may lead into a folder this process cannot write to (1.14.49).
+        if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') throw new Error(`The lock of the ledger at ${this.path} could not be created: ${(e as Error).message}. It stands beside the file that path leads to, so that every server takes the same one. Nothing was recorded. The server needs to be able to create files in that folder.`);
+        if (code !== 'EEXIST') throw e;
       }
       this.reclaimStale(lockPath);
       if (Date.now() >= deadline) {
@@ -253,6 +305,7 @@ export class Ledger {
     try {
       fd = openSync(claimPath, 'wx', 0o600);
     } catch (e) {
+      if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return; // the claim is just being removed; retry the lock
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       try { if (Date.now() - statSync(claimPath).mtimeMs > LOCK_STALE_MS) unlinkSync(claimPath); } catch { /* finished or cleared meanwhile */ }
       return; // another waiter is clearing it; retry the lock
@@ -305,6 +358,31 @@ export class Ledger {
     }
   }
 
+  /**
+   * Does the line just appended stand right after what this write read? Since
+   * 1.14.49 the lock follows symbolic links, but a hard link, or one file
+   * mounted into two containers, still gives a second server a lock of its
+   * own. Two lines written at one moment then stand one behind the other: the
+   * first follows the last line read and counts; the second does not, and its
+   * writer stops here, before anything is signed. The file no longer
+   * verifies after that and refuses every spend, but the budget held.
+   * The same payment written twice in one millisecond is two equal lines, and
+   * neither writer can tell which is its own, so a line found twice is refused.
+   */
+  private assertNextLine(line: string): void {
+    const mine = Buffer.from(line + '\n');
+    const fd = openSync(this.path as string, 'r');
+    let tail: Buffer;
+    try {
+      tail = Buffer.alloc(Math.max(0, fstatSync(fd).size - this.bytes));
+      for (let at = 0, n; at < tail.length && (n = readSync(fd, tail, at, tail.length - at, this.bytes + at)) > 0;) at += n;
+    } finally { closeSync(fd); }
+    if (tail.indexOf(mine) !== 0 || tail.indexOf(mine, mine.length) !== -1) {
+      throw new Error(`Another process wrote to the ledger at ${this.path} at the same moment without waiting for this one's lock, so the line just written does not follow the last one and does not count. If it was a new spend, that spend was not signed; if it was the outcome of an earlier spend, that spend may have gone out and stays counted. That happens when servers reach one ledger under different names (a hard link, or a single file mounted into two containers). Give every server the same path, or mount the folder instead of the file, and look at the end of the ledger: while the line stands there it does not verify, and every spend is refused.`);
+    }
+    this.bytes += mine.length;
+  }
+
   private append(body: Omit<Entry, 'hash' | 'prev' | 'seq' | 'ts'> & Record<string, unknown>): Entry {
     if (this.integrity) throw new Error(`The ledger at ${this.path} is not intact (${this.integrity}); refusing to record or spend until the operator has looked at it.`);
     if (this.path) this.assertLockHeld();
@@ -313,7 +391,10 @@ export class Ledger {
     const entry = { ...full, hash } as Entry;
     const line = JSON.stringify(entry);
     if (line.length > MAX_LINE) throw new Error('ledger entry too large');
-    if (this.path) appendFileSync(this.path, line + '\n', { mode: 0o600 });
+    if (this.path) {
+      appendFileSync(this.path, line + '\n', { mode: 0o600 });
+      this.assertNextLine(line);
+    }
     this.entries.push(entry);
     this.seq = entry.seq;
     this.last = hash;

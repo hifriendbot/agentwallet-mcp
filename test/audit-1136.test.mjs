@@ -106,8 +106,8 @@ try {
   // decimals passes the cap and stops at the nonce fetch.
   rpcQueue.push({ result: '0x' + '0'.repeat(62) + '12' });
   await refused('ERC-20 transferFrom of 1 base unit on a token that answers decimals() still passes the cap', () => localSend(8453, fresh20(), 0n, '0x23b872dd' + ATT + ATT + '0'.repeat(63) + '1'), /eth_getTransactionCount|not served/);
-  // A token id above the cap was refused before and still is, by the cap itself.
-  await refused('a token id above the cap is still refused by the cap on a target whose decimals() answer is unusable', () => { rpcQueue.push({ result: '0x' + 'ff'.repeat(40) }); return localSend(8453, fresh20(), 0n, '0x23b872dd' + ATT + ATT + '0'.repeat(60) + '1000'); }, /exceeds AGENTWALLET_MAX_TX_TOKEN/);
+  // A target whose decimals() answer is unusable is refused as well, whatever the number (1.14.49; until then only above the cap).
+  await refused('a token id is refused on a target whose decimals() answer is unusable', () => { rpcQueue.push({ result: '0x' + 'ff'.repeat(40) }); return localSend(8453, fresh20(), 0n, '0x23b872dd' + ATT + ATT + '0'.repeat(60) + '1000'); }, /decimals\(\) answer is not one the cap can use/);
   // The operator's escape hatch opens it, as it does for the explicit NFT selectors.
   process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS = '1';
   await refused('with AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1 the call reaches the cap and then the nonce fetch', () => localSend(8453, fresh20(), 0n, '0x23b872dd' + ATT + ATT + '0'.repeat(63) + '1'), /eth_getTransactionCount|not served/);

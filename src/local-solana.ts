@@ -22,10 +22,11 @@ import {
   TransactionInstruction,
   LAMPORTS_PER_SOL,
   SendTransactionError,
+  TransactionExpiredBlockheightExceededError,
 } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { lookupTrustedDecimals } from './x402-payment.js';
-import { openKeyfile } from './keyfile.js';
+import { openKeyfile, secretFileError } from './keyfile.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
 import { markMaybeLive, isMaybeLive, connectionNeverMade } from './maybe-live.js';
 import { assertToolCallLive } from './cancel.js';
@@ -102,7 +103,7 @@ export function getSolanaKeypair(): Keypair {
       }
       raw = openKeyfile(readFileSync(file, 'utf8')); // an encrypted keyfile is opened with the configured passphrase
     } catch (e) {
-      throw new Error(`Could not read AGENTWALLET_SOLANA_KEYFILE at ${file}: ${(e as Error).message}`);
+      throw new Error(secretFileError('AGENTWALLET_SOLANA_KEYFILE', file, e, ', and a key belongs in AGENTWALLET_SOLANA_KEY'));
     }
   }
   if (!raw) throw new Error('Solana local signing is not configured.');
@@ -295,6 +296,17 @@ export function solanaPaymentCapRefusal(mint: string, raw: string, decimals: num
   }
 }
 
+/**
+ * Refuses an x402 recipient the signer would refuse, on the reading the
+ * signer makes: one that exists and is no wallet (a token account, a mint, a
+ * program). quote_x402 asks, with nothing signed (1.14.49).
+ */
+export async function assertSolanaPayee(to: string, chainId: number): Promise<void> {
+  const conn = connection(chainId);
+  await assertCluster(conn, chainId);
+  await assertRecipientIsWallet(conn, publicKey(to));
+}
+
 const CONFIRM_TIMEOUT_MS = 90_000;
 
 /**
@@ -331,7 +343,25 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
   }
   // Marked, not worded: the ledger keeps the spend counted because of the marker, never because of the text (1.14.3).
   const after = (what: string) => markMaybeLive(new Error(`Transaction ${local} was BROADCAST but ${what}. Check it on an explorer before retrying: a retry is a second transfer.`), local);
+  // What the node reports is said as it is (1.14.49). The spend stays counted
+  // all the same: one node says so, and a budget given back on its word would
+  // be given back for a transfer that went through behind a wrong answer.
+  const failedOnChain = (err: unknown) => markMaybeLive(new Error(`Transaction ${local} was BROADCAST, and the node reports that it failed on chain: ${scrubRpcSecrets(JSON.stringify(err) ?? '').slice(0, 200)}. A failed transaction moves none of the transfer and costs its fee. The spend stays counted, because this is one node's word. Check the signature on an explorer: if it failed there too, sending again is not a second transfer.`), local, 'it failed on chain');
   if (reported !== local) throw after(`the RPC answered with a different signature (${scrubRpcSecrets(String(reported)).slice(0, 90)}), so the node cannot be trusted about its fate`);
+  // web3.js asks for the status once beside its subscription and catches no
+  // failure of that request, so a node that answered it with a 5xx stopped the
+  // whole server right after the broadcast, and the signature reached nobody
+  // (1.14.49). A status that cannot be read is no status: the subscription, the
+  // block height and the timeout below still decide.
+  const status = conn.getSignatureStatus.bind(conn);
+  conn.getSignatureStatus = (...args) => status(...args).catch(() => ({ context: { slot: 0 }, value: null }));
+  // A notification web3.js cannot read is thrown inside its WebSocket handler,
+  // where nothing catches it, and stopped the server the same way. It counts as none.
+  const socket = (conn as unknown as { _rpcWebSocket?: { emit: (...a: unknown[]) => boolean } })._rpcWebSocket;
+  if (socket) {
+    const emit = socket.emit.bind(socket);
+    socket.emit = (...a) => { try { return emit(...a); } catch { return false; } };
+  }
   const confirm = conn.confirmTransaction({ signature: local, blockhash, lastValidBlockHeight }, 'confirmed');
   const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(after(`was not confirmed within ${CONFIRM_TIMEOUT_MS / 1000} s`)), CONFIRM_TIMEOUT_MS).unref());
   let result: Awaited<typeof confirm>;
@@ -339,9 +369,15 @@ async function sendSigned(conn: Connection, tx: Transaction, payer: Keypair): Pr
     result = await Promise.race([confirm, timeout]);
   } catch (e) {
     if (isMaybeLive(e)) throw e;
-    throw after(`confirmation failed: ${e instanceof Error ? e.message : JSON.stringify(e)}`);
+    if (e instanceof TransactionExpiredBlockheightExceededError) {
+      // Not proof either: with a node whose subscriptions do not work, a
+      // transaction that landed ends here as well.
+      throw markMaybeLive(new Error(`Transaction ${local} was BROADCAST, and the node reports that its blockhash expired before it was seen confirmed. It may have landed before that, so the spend stays counted. Check the signature on an explorer before retrying: if it is there and did not fail, a retry is a second transfer; if it is still not there a few minutes from now, it can no longer land.`), local, 'its blockhash expired before it was seen confirmed');
+    }
+    if (!(e instanceof Error)) throw failedOnChain(e); // web3.js rejects with the bare error value when it learns of it from the status
+    throw after(`confirmation failed: ${e.message}`);
   }
-  if (result.value.err) throw after(`it failed on chain: ${JSON.stringify(result.value.err)}`);
+  if (result.value.err) throw failedOnChain(result.value.err);
   return local;
 }
 

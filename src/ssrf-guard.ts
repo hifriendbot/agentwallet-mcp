@@ -150,6 +150,12 @@ export function isPrivateAddress(ipRaw: string): boolean {
 
   const g = expandIPv6(ip);
   if (!g) return true;                                              // isIP said IPv6 but it will not parse: refuse
+  // Public IPv6 addresses are assigned from 2000::/3 alone, so an address
+  // outside it is refused, whatever network a local route leads it to. Until
+  // 1.14.49 only the ranges named below were, and 200::/7, 4000::/3 and the
+  // rest of the unassigned space passed as public. The IPv4 forms rewritten
+  // by canonicalizeHost do not reach this line.
+  if ((g[0] & 0xe000) !== 0x2000) return true;
   if (zeroThrough(g, 7) && g[7] <= 1) return true;                  // :: unspecified, ::1 loopback
   if ((g[0] & 0xfe00) === 0xfc00) return true;                      // fc00::/7 unique-local
   if ((g[0] & 0xffc0) === 0xfe80) return true;                      // fe80::/10 link-local
@@ -164,6 +170,7 @@ export function isPrivateAddress(ipRaw: string): boolean {
   if (g[0] === 0x2001 && g[1] === 2 && g[2] === 0) return true;     // 2001:2::/48 benchmarking
   if (g[0] === 0x2001 && g[1] === 3) return true;                   // 2001:3::/32 AMT relays
   if (g[0] === 0x2001 && (g[1] & 0xfff0) === 0x20) return true;     // 2001:20::/28 ORCHIDv2 identifiers, not routable
+  if (g[0] === 0x2001 && g[1] < 0x200) return true;                 // the rest of 2001::/23, IETF protocol assignments, as 192.0.0.0/24 above; the first block given to providers is 2001:200::/23 (1.14.49)
   if (g[0] === 0x3fff && (g[1] & 0xf000) === 0) return true;        // 3fff::/20 documentation
   if (g[0] === 0x5f00) return true;                                 // 5f00::/16 segment routing identifiers
   // ISATAP (RFC 5214) puts an IPv4 address in the last 32 bits behind the

@@ -14,6 +14,8 @@
  */
 import { randomBytes, scryptSync, createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+import { getSystemErrorMap } from 'node:util';
 
 export const KEYFILE_MARKER = 'agentwallet-keyfile';
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 };
@@ -84,6 +86,29 @@ export function decryptKeyfile(text: string, passphrase: string): string {
   }
 }
 
+/**
+ * The refusal for a secret's file that could not be opened. The value is left
+ * out, because the key or the passphrase itself may stand in the setting that
+ * takes the path, and Node's own message repeats the path, so only the
+ * system's reason is taken from it. Until 1.14.49 the start-up error printed
+ * both. What helps with a mistyped path is said without the value: how it is
+ * read. An error that is not the file system's (a wrong passphrase, a damaged
+ * file) comes after the file was read, so the value is a path, and it is named.
+ */
+export function secretFileError(setting: string, file: string, e: unknown, instead: string): string {
+  const err = e as NodeJS.ErrnoException;
+  if (typeof err?.syscall !== 'string') return `Could not read ${setting} at ${file}: ${err?.message ?? String(e)}`;
+  const reason = getSystemErrorMap().get(err.errno ?? 0)?.[1];
+  return `Could not read the file that ${setting} names (${err.code}${reason ? `: ${reason}` : ''}). The value is not shown because it may be the secret itself: ${setting} takes the path of a file${instead}. ` +
+    (isAbsolute(file) ? 'The path is taken exactly as written.' : `It is not a full path, so it was looked for from the folder this program was started in, ${process.cwd()}.`) + ' "~" and variables in it are not expanded.';
+}
+
+/** Is this whole value a key in one of the forms the key settings take (64 hex characters; a Solana key as base58, base64 or an array of numbers)? Hardly any path looks like that, and one that does can be written with ./ in front (1.14.49). */
+export function looksLikeKey(value: string): boolean {
+  const t = value.trim().replace(/^(["'])(.*)\1$/s, '$2').trim(); // quotes kept in the value are a common slip
+  return /^(0x)?[0-9a-f]{64}$/i.test(t) || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(t) || /^([A-Za-z0-9+/]{86}==|(?!\/)[A-Za-z0-9+/]{86}|[A-Za-z0-9+/]{128})$/.test(t) || /^\[\s*\d{1,3}(\s*,\s*\d{1,3}){31,}\s*\]$/.test(t);
+}
+
 const warnedPaths = new Set<string>();
 /**
  * One line on stderr when a file that should be private to the operator can
@@ -118,7 +143,7 @@ export function keyfilePassphrase(env: NodeJS.ProcessEnv = process.env): string 
     // the file is the operator's.
     warnIfReadableByOthers(file, 'AGENTWALLET_KEYFILE_PASSPHRASE_FILE');
     let t: string;
-    try { t = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`Could not read AGENTWALLET_KEYFILE_PASSPHRASE_FILE at ${file}: ${(e as Error).message}`); }
+    try { t = readFileSync(file, 'utf8'); } catch (e) { throw new Error(secretFileError('AGENTWALLET_KEYFILE_PASSPHRASE_FILE', file, e, ', and a passphrase belongs in AGENTWALLET_KEYFILE_PASSPHRASE')); }
     t = t.replace(/\r?\n$/, '');
     if (!t) throw new Error(`AGENTWALLET_KEYFILE_PASSPHRASE_FILE at ${file} is empty.`);
     return t;

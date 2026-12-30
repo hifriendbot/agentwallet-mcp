@@ -26,6 +26,10 @@ const SHAPES: Record<string, Shape> = {
 /** multiSend(bytes): packed entries of uint8 operation, address to, uint256 value, uint256 length, data. */
 const MULTISEND = '8d80ff0a';
 
+/** memo(address,bytes,bytes32,bytes): one call with a note attached, run for the account that sent it. Arc has it as its Memo contract (1.14.49). */
+const MEMO = 'c3b2c4f8';
+const MEMO_PARAMS = [{ type: 'address' }, { type: 'bytes' }, { type: 'bytes32' }, { type: 'bytes' }] as const;
+
 /** Permits: the calls that grant the signer's allowance whoever sends them. */
 export const SIGNED_GRANT_SELECTORS: ReadonlySet<string> = new Set([
   'd505accf', // EIP-2612 permit
@@ -43,6 +47,18 @@ export const SIGNED_GRANT_SELECTORS: ReadonlySet<string> = new Set([
  * (ERC-2771), and an approval made there would then be the wallet's.
  */
 export const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+/**
+ * May this aggregator call run its list as the account that sent it? Only
+ * Multicall3 is known not to. Arc's Multicall3From has the same functions and
+ * makes every call as the wallet (1.14.49).
+ */
+export const mayActForCaller = (to: string, data: string): boolean => isAggregate(data) && to.toLowerCase() !== MULTICALL3;
+
+/** Arc's Multicall3From, at the same address on its mainnet and testnet. */
+const MULTICALL3_FROM = '0x522faf9a91c41c443c66765030741e4aace147d0';
+/** Is this a call known to run its list as the account that sent it: a memo call, one to Arc's Multicall3From, or one to a Batch precompile (1.14.49)? */
+export const runsAsCaller = (to: string, data: string): boolean =>
+  isBatchPrecompile(to, data) || (isAggregate(data) && (data.slice(2, 10).toLowerCase() === MEMO || to.toLowerCase() === MULTICALL3_FROM));
 
 /** ERC-3009 transfers: from, to and value are the first three words of each. */
 export const ERC3009_SELECTORS: ReadonlySet<string> = new Set([
@@ -107,7 +123,7 @@ export function batchPrecompileCalls(to: string, data: string): AggregatedCall[]
 /** Is this calldata an aggregator call, by its selector? */
 export function isAggregate(data: string): boolean {
   const s = /^0x[0-9a-fA-F]{8}/.test(data) ? data.slice(2, 10).toLowerCase() : '';
-  return s === MULTISEND || Object.hasOwn(SHAPES, s);
+  return s === MULTISEND || s === MEMO || Object.hasOwn(SHAPES, s);
 }
 
 /**
@@ -121,6 +137,10 @@ export function aggregatedCalls(data: string): AggregatedCall[] | null {
   const args = ('0x' + data.slice(10)) as `0x${string}`;
   try {
     if (s === MULTISEND) return unpack(String((decodeAbiParameters([{ type: 'bytes' }], args) as readonly unknown[])[0]).slice(2));
+    if (s === MEMO) {
+      const [target, call] = decodeAbiParameters(MEMO_PARAMS, args);
+      return [{ to: target, data: call, value: 0n }];
+    }
     const shape = SHAPES[s];
     const list = (decodeAbiParameters(shape.params as never, args) as readonly unknown[])[shape.list] as ReadonlyArray<ReadonlyArray<unknown>>;
     const calls = list.map((c) => ({ to: String(c[0]), data: String(c[shape.data]), value: shape.value === undefined ? 0n : c[shape.value] as bigint }));

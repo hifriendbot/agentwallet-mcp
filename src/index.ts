@@ -36,6 +36,7 @@ import {
   SOLANA_CHAIN_IDS,
   assetLabel,
   autopayAssetAllowed,
+  KNOWN_ASSETS,
   autopayEnvCap,
   effectiveAutopayCap,
   maxAuthWindowSeconds,
@@ -63,9 +64,9 @@ import {
   resolveRpcUrl,
 } from './local-wallet.js';
 import { localSignAuthorization, localEthCall, localGetCode, localSignPermit2Upto, probeTokenDecimals, assertRpcServesChain, wrapsCallTo } from './local-wallet.js';
-import { WRAPPED_NATIVE, wrappedNativeAddress, coinHasToken } from './wrapped-native.js';
+import { WRAPPED_NATIVE, wrappedNativeAddress, coinHasToken, nativeCoinToken } from './wrapped-native.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
-import { assertOwnBytes, aggregatedCalls, batchPrecompileCalls, isBatchPrecompile, isAggregate, AGGREGATE_MAX_CALLS, DelegateEntryError, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, SIGNED_GRANT_SELECTORS } from './aggregate.js';
+import { assertOwnBytes, aggregatedCalls, batchPrecompileCalls, isBatchPrecompile, isAggregate, AGGREGATE_MAX_CALLS, DelegateEntryError, ERC3009_RECEIVE_SELECTORS, ERC3009_SELECTORS, MULTICALL3, runsAsCaller, SIGNED_GRANT_SELECTORS } from './aggregate.js';
 import {
   buildUptoAuthorization, uptoPayload, permit2AllowanceCalldata, permit2ApproveCalldata, decodeUint, permit2Address,
   facilitatorAddressOf, X402_UPTO_PERMIT2_PROXY,
@@ -91,6 +92,7 @@ import {
   mintDecimalsStrict,
   splAccountRent,
   solanaPaymentCapRefusal,
+  assertSolanaPayee,
 } from './local-solana.js';
 import { localSimulate, setCoinBudgetCheck, envSwitch, SWITCH_ENV, localPaymentCapRefusal } from './local-wallet.js';
 import {
@@ -98,7 +100,7 @@ import {
   budgetReport, units as policyUnits, human as policyHuman, rawToUnits, type LoadedPolicy,
 } from './policy.js';
 import { Ledger, type ReserveInput, type Limits, type SpendMethod } from './ledger.js';
-import { markMaybeLive, isMaybeLive, carryMaybeLive, connectionNeverMade, maybeLiveTx } from './maybe-live.js';
+import { markMaybeLive, isMaybeLive, carryMaybeLive, connectionNeverMade, maybeLiveTx, maybeLiveReport } from './maybe-live.js';
 import { discover } from './discovery.js';
 import { runToolCall, toolCallSignal, assertToolCallLive } from './cancel.js';
 
@@ -353,7 +355,8 @@ const SPEND_LAYOUTS: Record<string, { kind: 'token' | 'approval'; what: string; 
   // word is not compared with the wallet, as the owner of a permit is not: one
   // relayed for somebody else is counted as if it were the wallet's own.
   // receiveWithAuthorization is not here: only the payee can send it, so sent
-  // by the wallet it collects a payment (see multicallCalls for a batch).
+  // by the wallet it collects a payment (see multicallCalls for a batch, and
+  // describeListedCall for one that another contract passes on).
   e3ee160e: { kind: 'token', what: 'ERC-3009 transferWithAuthorization', toIndex: 1, amountIndex: 2 },   // transferWithAuthorization(address,address,uint256,uint256,uint256,bytes32,uint8,bytes32,bytes32)
   cf092995: { kind: 'token', what: 'ERC-3009 transferWithAuthorization', toIndex: 1, amountIndex: 2 },   // the same with the signature as bytes
   ba087652: { kind: 'token', what: 'ERC-4626 redeem', toIndex: 1, amountIndex: 0 },               // redeem(uint256,address,address)
@@ -634,6 +637,8 @@ const MOVED_ASSETS: Record<string, MovedAssets> = {
   } },
 };
 
+/** burn(uint256), which at the contract a chain's coin moves through takes the coin from the caller (1.14.49). */
+const COIN_BURN_SELECTOR = '42966c68';
 /** The chain's coin as a moved asset: the zero address, which is how Balancer writes it and how assertSendTarget reads it. */
 const MOVED_COIN = '0x' + '0'.repeat(40);
 /** The tokens a call takes from the wallet or draws out of its position, by MOVED_ASSETS; empty when the shape is not in the table. `to` is the contract called. A call that cannot be decoded refuses. */
@@ -770,10 +775,11 @@ function multicallCalls(data: string, to: string, chainId: number): Array<{ to: 
     // An aggregator and the precompile say which contract each call goes to, so a withdraw() there is an unwrap only at the wrapped coin.
     const wrapped = !(aggregate || precompile) || target.toLowerCase() === wrappedNativeAddress(chainId);
     const s = c.slice(2, 10).toLowerCase();
-    if (aggregate && ERC3009_RECEIVE_SELECTORS.has(s)) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there pays the aggregator out of the signer's balance; refused rather than passed uncounted inside a batch. Nothing was signed.`);
+    if (aggregate && ERC3009_RECEIVE_SELECTORS.has(s)) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there pays whichever account the batch calls as, out of the signer's balance; refused rather than passed uncounted inside a batch. Send that call as its own transaction. Nothing was signed.`);
     // Wrapped in a multicall it is sent by the contract called, which is then the payee, unless that contract is the token itself (1.14.43).
     if (!aggregate && ERC3009_RECEIVE_SELECTORS.has(s) && lookupTrustedDecimals(chainId, target) === null) throw new Error(`policy: the ${name} sent to ${to} wraps an ERC-3009 receiveWithAuthorization (selector 0x${s}), which there can pay the contract called out of the signer's balance; refused rather than passed uncounted inside a batch. Send that call as its own transaction, or the operator can pin the token in AGENTWALLET_TOKEN_DECIMALS. Nothing was signed.`);
     const priced = SPEND_LAYOUTS[s]?.what ?? (EMBEDDED_PERMITS[s]?.assetIndex !== undefined ? EMBEDDED_PERMITS[s].what
+      : s === COIN_BURN_SELECTOR && nativeCoinToken(chainId, target) ? "a burn of the chain's coin"
       : wrapsCalls(s) ? 'another multicall' : wrapped && WRAPPED_NATIVE_SELECTORS.has(s) && c.length >= 10 ? 'a wrapped-native deposit or withdrawal' : null);
     if (c.length >= 10 && priced) throw new Error(
       `policy: the ${name} sent to ${to} wraps ${priced} (selector 0x${s}), which the policy counts and checks only when it is sent on its own; ` +
@@ -790,8 +796,11 @@ const unnamedPermitToken = (layout: { packed?: true }): string => layout.packed 
 /** Does the policy refuse a spend no dollar limit can price, with no host to ask about? */
 const unpricedRefusedHere = (): boolean => Boolean(POLICY.path) && unpricedRule(POL()) === 'refuse' && (Boolean(POL().budget) || unpricedRefusedByWord(POL()));
 
+/** Can this call bring a permit of the chain's own coin, which native_budget counts, with only a number for the token? (1.14.49) */
+const mayHideTheCoin = (layout: { packed?: true }, chainId: number): boolean => Boolean(layout.packed) && Boolean(POLICY.path) && coinHasToken(chainId) && Boolean(POL().native_budget?.[String(chainId)]);
+
 /** Refuses a protocol call whose own permit leaves an unlimited allowance to the contract called (1.14.42; see EMBEDDED_PERMITS). A short word refuses too. */
-function assertNoUnlimitedEmbeddedPermit(call: string, to: string): void {
+function assertNoUnlimitedEmbeddedPermit(call: string, to: string, chainId: number): void {
   const layout = /^0x[0-9a-fA-F]{8}/.test(call) ? EMBEDDED_PERMITS[call.slice(2, 10).toLowerCase()] : undefined;
   if (!layout) return;
   // The token cap refuses the forms it cannot price as well, and has a setting of its own (1.14.48).
@@ -805,7 +814,7 @@ function assertNoUnlimitedEmbeddedPermit(call: string, to: string): void {
   const byFlag = layout.maxIndex !== undefined && wordAt(layout.maxIndex) !== 0n;
   const word = wordAt(layout.amountIndex);
   if (!byFlag && !layout.always && (layout.packed ? ((word >> 16n) & (UNBOUNDED_APPROVAL - 1n)) !== UNBOUNDED_APPROVAL - 1n : word < UNBOUNDED_APPROVAL)) return;
-  const exact = capped || (unpricedRefusedHere() && (layout.always || layout.assetIndex === undefined))
+  const exact = capped || mayHideTheCoin(layout, chainId) || (unpricedRefusedHere() && (layout.always || layout.assetIndex === undefined))
     ? `Approve the token for the exact amount and send the call without the permit${unpricedRefusedHere() ? ' (for a token the policy cannot price, it has to allow unpriced spends)' : ''}.` : undefined;
   throw new Error(`${layout.what} sent to ${to} carries a permit for an unlimited approval of ${layout.assetIndex === undefined ? unnamedPermitToken(layout) : '0x' + call.slice(10 + layout.assetIndex * 64 + 24, 10 + (layout.assetIndex + 1) * 64)} to that contract${byFlag ? ' (approveMax is set)' : ''}, a standing grant over the whole balance; refused. ` +
     `${exact ?? (byFlag ? 'Send it with approveMax false, so the permit is for the amount withdrawn.' : layout.always ? 'Approve an exact amount instead.' : 'Name the exact amount instead.')}${lift} Nothing was signed.`);
@@ -856,7 +865,7 @@ function unlimitedGrantInMulticall(data: string, to: string, chainId: number, de
       continue;
     }
     if (byAggregator && !SIGNED_GRANT_SELECTORS.has(s)) continue; // the aggregator's own approval
-    assertNoUnlimitedEmbeddedPermit(call, target);
+    assertNoUnlimitedEmbeddedPermit(call, target, chainId);
     const forwarded = unlimitedPermit2Grant(call, target);
     if (forwarded) return { ...forwarded, wrapped: `${forwarded.wrapped} It is one of ${calls.length} calls wrapped in a multicall.` };
     const layout = SPEND_LAYOUTS[s];
@@ -924,17 +933,21 @@ function unlimitedGrantInPermitBatch(data: string, to: string): DescribedSend | 
 
 /**
  * The unlimited Permit2 allowance a call grants through a signed permit,
- * single or batch, whatever contract it is sent to; null when it is no such
- * call or every amount is bounded. A contract that forwards to Permit2 takes
+ * single or batch, or through Permit2's own approve (1.14.49), whatever
+ * contract it is sent to; null when it is no such call or every amount is
+ * bounded. A contract that forwards to Permit2 takes
  * the owner's signature in the same calldata and the allowance that results
  * is the same standing one, so the default refusal covers it there as well.
  * Until 1.14.40 both shapes were read only when the call named Permit2 itself.
+ * approve takes no signature, so it means something only at a Permit2: some
+ * chains have one at an address of their own, and with no policy set an
+ * unlimited approve went out there.
  */
 function unlimitedPermit2Grant(call: string, to: string): DescribedSend | null {
   if (!/^0x[0-9a-fA-F]{8}/.test(call)) return null;
   const s = call.slice(2, 10).toLowerCase();
   if (PERMIT2_BATCH_SELECTORS.has(s)) return unlimitedGrantInPermitBatch(call, to);
-  if (s !== PERMIT2_SINGLE_SELECTOR) return null;
+  if (s !== PERMIT2_SINGLE_SELECTOR && s !== PERMIT2_APPROVE_SELECTOR) return null;
   const layout = SPEND_LAYOUTS[s];
   const wordAt = (i: number): string => {
     const w = call.slice(10 + i * 64, 10 + (i + 1) * 64);
@@ -944,7 +957,7 @@ function unlimitedPermit2Grant(call: string, to: string): DescribedSend | null {
   if (BigInt('0x' + wordAt(layout.amountIndex)) < UNBOUNDED_APPROVAL) return null;
   return {
     kind: 'approval', to: '0x' + wordAt(layout.toIndex).slice(24), asset: '0x' + wordAt(layout.tokenIndex!).slice(24), raw: UINT256_MAX.toString(), decimals: 0, unbounded: true,
-    wrapped: `It is ${layout.what} (selector 0x${s}) sent to ${to}, a contract that can pass it to Permit2.`,
+    wrapped: `It is ${layout.what} (selector 0x${s}) sent to ${to}, a contract that ${s === PERMIT2_APPROVE_SELECTOR ? 'may be another Permit2, since some chains have one at an address of their own' : 'can pass it to Permit2'}.`,
   };
 }
 
@@ -989,7 +1002,11 @@ const SIGNED_FOR_TARGET: Record<string, string> = {
  * since that is what the permit could be passed on to. The same goes for a
  * permit on a chain whose coin moves through a token contract while
  * native_budget covers that chain: recorded under the forwarder, a permit of
- * the coin was not counted there (until 1.14.45).
+ * the coin was not counted there (until 1.14.45). And the same goes for a
+ * permit under a dollar budget that lets unpriced spends through, on a chain
+ * where the budget prices a stablecoin: a permit of that stablecoin was
+ * recorded under the forwarder with no dollar figure (until 1.14.49). A
+ * budget that refuses unpriced spends refuses such a line when it is reserved.
  */
 async function assertSignedCallMeetsItsToken(selector: string, to: string, chainId: number): Promise<void> {
   const what = Object.hasOwn(SIGNED_FOR_TARGET, selector) ? SIGNED_FOR_TARGET[selector] : undefined;
@@ -1001,13 +1018,50 @@ async function assertSignedCallMeetsItsToken(selector: string, to: string, chain
   }
   const p = POL();
   const coinBudgeted = selector !== '7ac2ff7b' && coinHasToken(chainId) && Boolean(p.native_budget?.[String(chainId)]);
-  const mustBeNamed = ERC3009_SELECTORS.has(selector) || coinBudgeted || (p.contracts?.deny ?? []).some((e) => { const i = e.indexOf(':'); return i < 0 ? /^0x/i.test(e) : Number(e.slice(0, i)) === chainId; }); // a bare Solana mint denies nothing here
+  const dollarBudgeted = selector !== '7ac2ff7b' && Boolean(p.budget) && unpricedRule(p) === 'allow' && KNOWN_ASSETS.some((a) => a.chainId === chainId && a.stable);
+  const mustBeNamed = ERC3009_SELECTORS.has(selector) || coinBudgeted || dollarBudgeted || (p.contracts?.deny ?? []).some((e) => { const i = e.indexOf(':'); return i < 0 ? /^0x/i.test(e) : Number(e.slice(0, i)) === chainId; }); // a bare Solana mint denies nothing here
   if (mustBeNamed && !(p.assets?.allow && assetAllowed(p, chainId, to).ok) && !namedTokenCallAllowed(p, chainId, to, what).ok) {
     throw new Error(`policy: ${what} (selector 0x${selector}) is sent to ${to} on chain ${chainId}, a contract this server does not know as a token and the operator has not listed in contracts.allow. It could pass the signature on to another token, so the call is refused rather than recorded under ${to}. The operator can add "${chainId}:${to}" to contracts.allow, or set unknown_calls to "allow". Nothing was signed.`);
   }
 }
 
-async function describeSend(body: Record<string, unknown>, chainId: number): Promise<DescribedSend> {
+/**
+ * Two calls that reserve nothing at most contracts and are a spend of the
+ * wallet's at one that is listed (1.14.49). burn(uint256) is not a shape the
+ * policy prices, except at the contract the chain's coin moves through: there
+ * it takes the coin from the wallet, and it is reserved as a spend of the coin
+ * to that contract. A receiveWithAuthorization collects a payment, since a
+ * token pays only the account that sends it; one that the wallet signed and
+ * that pays another account can work only when the contract called passes it
+ * on, so it is reserved as transferWithAuthorization is, to the account it
+ * pays. `unknown` stays set: the operator has to have listed the contract, as
+ * before.
+ */
+async function describeListedCall(d: DescribedSend, data: string, value: string, chainId: number, walletId: string | undefined): Promise<DescribedSend> {
+  if (!POLICY.path || d.kind !== 'contract' || !/^0x[0-9a-fA-F]{8}/.test(data)) return d;
+  const selector = data.slice(2, 10).toLowerCase();
+  const coin = selector === COIN_BURN_SELECTOR ? nativeCoinToken(chainId, d.to) : undefined;
+  if (!coin && !(ERC3009_RECEIVE_SELECTORS.has(selector) && lookupTrustedDecimals(chainId, d.to) === null)) return d;
+  const wordAt = (i: number): string => {
+    const w = data.slice(10 + i * 64, 10 + (i + 1) * 64);
+    if (w.length !== 64) throw new Error(`policy: calldata for ${coin ? "a burn of the chain's coin" : 'ERC-3009 receiveWithAuthorization'} is truncated (word ${i} has ${w.length / 2} bytes, expected 32); refused rather than treated as a plain contract call. Nothing was signed.`);
+    return w;
+  };
+  const spend = (to: string, amount: string, decimals: number): DescribedSend =>
+    ({ ...d, kind: 'token', to, asset: d.to, raw: BigInt('0x' + amount).toString(), decimals, ...(BigInt(value) > 0n ? { carried: { raw: value, to: d.to } } : {}) });
+  if (coin) return spend(d.to, wordAt(0), coin.decimals);
+  const [from, payee] = [wordAt(0), wordAt(1)].map((w) => '0x' + w.slice(24).toLowerCase());
+  const amount = wordAt(2);
+  if (from === payee) return d;
+  const own = anyLocalMode() ? getLocalAddress() : await hostedAddress(String(walletId ?? ''), 'whether the signed transfer takes from this wallet could not be told');
+  if (from !== own.toLowerCase()) return d; // another account signed it, so it takes nothing from this one
+  let decimals = 0;
+  try { decimals = await resolveTrustedDecimals(chainId, d.to); } catch { decimals = 0; } // unpriced whatever its decimals
+  return spend(payee, amount, decimals);
+}
+
+/** `walletId` is the hosted wallet the call is for; a local key needs none. */
+async function describeSend(body: Record<string, unknown>, chainId: number, walletId?: string): Promise<DescribedSend> {
   // Calldata means nothing on a Solana chain, whichever way the chain was
   // chosen. The tools refused it only when the call named the chain; with a
   // Solana chain in AGENTWALLET_CHAIN_ID and no chain_id it got this far, was
@@ -1145,7 +1199,7 @@ async function describeSend(body: Record<string, unknown>, chainId: number): Pro
     }
   }
   if (data && data !== '0x') {
-    const d = describeUnpriced(data, to, value, chainId);
+    const d = await describeListedCall(describeUnpriced(data, to, value, chainId), data, value, chainId, walletId);
     // A protocol call that carries a permit and names its token and amount is
     // an approval of the contract called, whatever else it does, so under a
     // policy it is reserved as one (1.14.42): approving the pool and then
@@ -1197,16 +1251,17 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
       if (passed) credits.push({ account: target.toLowerCase(), what: 'the aggregate call', role: 'recipient of native value a wrapped call carries' });
       // The precompile runs each call as the wallet, so each contract it calls
       // is asked about as it is when the wallet calls it (1.14.48). Until then
-      // listing the precompile opened every contract on the chain.
-      if (wrapped && call !== '0x' && isBatchPrecompile(to, data)) {
+      // listing the precompile opened every contract on the chain. The same
+      // goes for a memo call and for Arc's Multicall3From (1.14.49).
+      if (wrapped && call !== '0x' && runsAsCaller(to, data)) {
         const u = unknownCallAllowed(POL(), chainId, target, call.slice(0, 10).toLowerCase());
-        if (!u.ok) throw new Error(`${u.reason} (This call is one of ${wrapped.length} in a Batch precompile call.) Nothing was signed.`);
+        if (!u.ok) throw new Error(`${u.reason} (This call is one of ${wrapped.length} in a ${isBatchPrecompile(to, data) ? 'Batch precompile call' : 'call that runs them as the wallet'}.) Nothing was signed.`);
       }
       // With no calldata it is a plain send of nothing, which the recipient lists judge when it is made alone.
-      if (wrapped && call === '0x' && isBatchPrecompile(to, data)) credits.push({ account: target.toLowerCase(), what: 'the Batch precompile call', role: 'account a wrapped call without data goes to' });
+      if (wrapped && call === '0x' && runsAsCaller(to, data)) credits.push({ account: target.toLowerCase(), what: isBatchPrecompile(to, data) ? 'the Batch precompile call' : 'the call that runs its list as the wallet', role: 'account a wrapped call without data goes to' });
       const grant = unlimitedPermit2Grant(call, target); // a batch permit inside a listed contract's multicall (1.14.40)
       if (grant) return grant;
-      assertNoUnlimitedEmbeddedPermit(call, target);
+      assertNoUnlimitedEmbeddedPermit(call, target, chainId);
       // A batch permit is several allowances in one call, a shape no budget
       // counts, so under a policy it is refused here as it is at Permit2
       // itself, bounded or not, alone or inside a multicall (1.14.41).
@@ -1228,6 +1283,12 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
       if (carriedPermit && carriedPermit.assetIndex === undefined && unpricedRefusedHere()) throw new Error(
         `policy: ${carriedPermit.what} sent to ${target} carries a permit of ${unnamedPermitToken(carriedPermit)}, which no dollar limit can price because the call does not name it; refused, as an unpriced approval is (set unpriced_spends to "allow" in the policy to let such spends through). Nothing was signed.`
       );
+      // Where the chain's coin moves through a token contract, the number can
+      // stand for the coin, and native_budget would not have counted it (1.14.49).
+      if (carriedPermit && mayHideTheCoin(carriedPermit, chainId)) throw new Error(
+        `policy: ${carriedPermit.what} sent to ${target} gives the token of the permit it carries only by its number in the pool. On chain ${chainId} that can be the chain's own coin, which native_budget.${chainId} counts only in a call that names it; ` +
+        `refused rather than passed uncounted. Send the full form of the call, which names the token, or approve the token and send the short form without a permit. Nothing was signed.`
+      );
       // The pool is the spender of the permit in the short Aave forms, and the token is known to it alone.
       if (carriedPermit?.packed) {
         credits.push({ account: target.toLowerCase(), what: carriedPermit.what, role: 'spender of the permit it carries' });
@@ -1247,7 +1308,7 @@ function describeUnpriced(data: string, to: string, value: string, chainId: numb
     // grant that is refused by default when sent on its own (1.14.23).
     const grant = unlimitedGrantInMulticall(data, to, chainId);
     if (grant) return grant;
-    assertNoUnlimitedEmbeddedPermit(data, to);
+    assertNoUnlimitedEmbeddedPermit(data, to, chainId);
   }
   return { kind: 'contract', to, asset: '', raw: value, decimals: nativeDecimals(chainId), ...(isWrapped ? {} : { unknown: selector }), ...(credits.length ? { credits } : {}), ...(moves.length ? { moves } : {}), ...(scan.length ? { scan } : {}) };
 }
@@ -1308,8 +1369,9 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
   // Calldata the table cannot price is the operator's call, not the table's
   // (1.14.11). Without a policy nothing changes: the local caps and the
   // hosted signer judge the call on their own terms, as before.
+  const at = d.kind === 'token' ? d.asset : d.to; // the contract called: a spend read out of such a call has its payee in d.to (1.14.49)
   if (d.unknown && POLICY.path) {
-    const u = unknownCallAllowed(POL(), chainId, d.to, d.unknown);
+    const u = unknownCallAllowed(POL(), chainId, at, d.unknown);
     if (!u.ok) throw new Error(u.reason + ' Nothing was signed.');
   }
   if (POLICY.path) {
@@ -1330,13 +1392,13 @@ function assertSendTarget(d: DescribedSend, chainId: number): void {
     // policy cannot read, is refused on sight (1.14.20).
     for (const data of d.scan || []) {
       const denied = deniedCalldataWord(POL(), data);
-      if (denied) throw new Error(`policy: the call to ${d.to} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${denied} as an argument, and the policy denies that address (recipients.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
+      if (denied) throw new Error(`policy: the call to ${at} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${denied} as an argument, and the policy denies that address (recipients.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
       // So is a contract the operator denied (1.14.35): a token in
       // contracts.deny is refused as the asset of a transfer, and a listed
       // pool asked to lend it, pay it out or route a swap through it named
       // it in an argument nobody compared with the list.
       const deniedContract = deniedContractWord(POL(), data, chainId);
-      if (deniedContract) throw new Error(`policy: the call to ${d.to} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${deniedContract} as an argument, and the policy denies that contract (contracts.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
+      if (deniedContract) throw new Error(`policy: the call to ${at} on chain ${chainId} (selector ${d.unknown ?? data.slice(0, 10)}) carries ${deniedContract} as an argument, and the policy denies that contract (contracts.deny); refused rather than passed as a call the policy cannot price. Nothing was signed.`);
     }
     // The token a listed protocol call takes from the wallet or pays out of
     // its position is held to assets.allow, as a transfer of it is (1.14.35).
@@ -1537,15 +1599,24 @@ function localChainId(body?: Record<string, unknown>, qs?: URLSearchParams): num
  * stops and says exactly which variable is missing.
  */
 function refuseMissingLocalKey(family: 'solana' | 'evm'): never {
+  throw new Error(missingLocalKeyText(family));
+}
+function missingLocalKeyText(family: 'solana' | 'evm'): string {
   const wanted = family === 'solana'
     ? 'AGENTWALLET_SOLANA_KEY (or AGENTWALLET_SOLANA_KEYFILE)'
     : 'AGENTWALLET_PRIVATE_KEY (or AGENTWALLET_KEYFILE)';
-  throw new Error(
+  return (
     `This is a ${family === 'solana' ? 'Solana' : 'EVM'} operation and no local ${family === 'solana' ? 'Solana' : 'EVM'} key is configured, ` +
     `but this server is running in local signing mode. Refusing rather than routing it through the hosted ` +
     `custodial signer while you believe you hold the keys. Set ${wanted} to sign it here, or unset the other ` +
     `local key variables to use the hosted path for everything.`
   );
+}
+/** The chain family of an x402 payment this server would have to sign here and has no key for, or null. pay_x402 and quote_x402 both ask (1.14.49). */
+function missingLocalKeyFor(chainId: number): 'solana' | 'evm' | null {
+  if (!anyLocalMode()) return null;
+  if (isSolanaChain(chainId)) return isSolanaLocalMode() ? null : 'solana';
+  return isLocalMode() ? null : 'evm';
 }
 
 async function routeLocally(
@@ -1776,28 +1847,32 @@ function signerRoute(method: string, path: string): 'spend' | 'x402' | null {
  * as the call is (1.14.46).
  */
 const hostedWalletAddress = new Map<string, string>();
+/** The address of a hosted wallet, read once; `unknown` says what cannot be told without it. */
+async function hostedAddress(walletId: string, unknown: string): Promise<string> {
+  let own = hostedWalletAddress.get(walletId);
+  if (own !== undefined) return own;
+  let w: { address?: unknown; wallet_address?: unknown } | null;
+  try {
+    w = (await apiInner(`/wallets/${encodeURIComponent(walletId)}`, 'GET', undefined, { 'X-AGW-SKIP-X402': 'true' })) as { address?: unknown; wallet_address?: unknown } | null;
+  } catch (e) {
+    throw new Error(`The address of wallet ${serverText(walletId)} could not be read from the AgentWallet API host (${serverText((e as Error)?.message ?? e)}), so ${unknown}; refused. Nothing was signed.`);
+  }
+  own = String(w?.address || w?.wallet_address || '');
+  // A 2xx that names no usable address says nothing about whose address the
+  // call is sent to, so it refuses as a read that failed does. Until 1.14.40
+  // it was compared as it came, matched nothing, and the call went on.
+  if (!/^0x[0-9a-fA-F]{40}$/.test(own)) {
+    throw new Error(`The AgentWallet API host answered without a usable EVM address for wallet ${serverText(walletId)}, so ${unknown}; refused. Nothing was signed.`);
+  }
+  hostedWalletAddress.set(walletId, own);
+  return own;
+}
 async function assertNotHostedSelfCall(walletId: string, body: Record<string, unknown>, chainId: number): Promise<void> {
   const data = String(body.data || '');
   const to = String(body.to || '');
   if (isSolanaChain(chainId) || !data || data === '0x' || !/^0x[0-9a-fA-F]{40}$/.test(to)) return;
   if (unlimitedApprovalsAllowed()) return; // no policy and the operator opened unlimited approvals: no guard is left for it to pass, as in local mode
-  let own = hostedWalletAddress.get(walletId);
-  if (own === undefined) {
-    let w: { address?: unknown; wallet_address?: unknown } | null;
-    try {
-      w = (await apiInner(`/wallets/${encodeURIComponent(walletId)}`, 'GET', undefined, { 'X-AGW-SKIP-X402': 'true' })) as { address?: unknown; wallet_address?: unknown } | null;
-    } catch (e) {
-      throw new Error(`The address of wallet ${serverText(walletId)} could not be read from the AgentWallet API host (${serverText((e as Error)?.message ?? e)}), so a call to the wallet's own address could not be ruled out; refused. Nothing was signed.`);
-    }
-    own = String(w?.address || w?.wallet_address || '');
-    // A 2xx that names no usable address says nothing about whose address the
-    // call is sent to, so it refuses as a read that failed does. Until 1.14.40
-    // it was compared as it came, matched nothing, and the call went on.
-    if (!/^0x[0-9a-fA-F]{40}$/.test(own)) {
-      throw new Error(`The AgentWallet API host answered without a usable EVM address for wallet ${serverText(walletId)}, so a call to the wallet's own address could not be ruled out; refused. Nothing was signed.`);
-    }
-    hostedWalletAddress.set(walletId, own);
-  }
+  const own = await hostedAddress(walletId, "a call to the wallet's own address could not be ruled out");
   const wrapped = own.toLowerCase() !== to.toLowerCase();
   if (wrapped && !wrapsCallTo(to, data, own)) return;
   throw new Error(`calldata sent to the wallet's own address (${own})${wrapped ? `, wrapped in a batch sent to ${to},` : ''} is refused. An account with no code ignores it, and an account with an EIP-7702 delegation ` +
@@ -1857,7 +1932,7 @@ async function api(path: string, method = 'GET', body?: Record<string, unknown>,
     // compared with it below.
     if (!anyLocalMode() && typeof body.chain_id !== 'number') body = { ...body, chain_id: chainId };
     reservedChain = chainId;
-    const d = await describeSend(body, chainId);
+    const d = await describeSend(body, chainId, m[1]);
     assertSendTarget(d, chainId);
     // The signer reads the recipient's token account again when it builds the
     // send. It is handed the rent this reservation counted, and refuses to
@@ -2032,9 +2107,9 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     if (route === 'spend' && !res.ok) namedTx = TX_HASH_IN_TEXT.exec(text)?.[1] ?? null;
     if (namedTx) throw liveTx('The AgentWallet API host returned a non-JSON response.', namedTx);
     if (signedAnyway) throw signedAnyway('The AgentWallet API host returned a non-JSON response.');
-    // A 2xx the host did not phrase as JSON may still have been a completed send; counted, not voided (1.14.3).
-    const err = new Error(`The AgentWallet API host returned a non-JSON response (HTTP ${res.status}).`);
-    throw res.ok && method === 'POST' ? markMaybeLive(err) : bodyFailed(err);
+    // A 2xx the host did not phrase as JSON may still have been a completed send; counted, not voided (1.14.3), and said to be so (1.14.49).
+    const err = bodyFailed(new Error(`The AgentWallet API host returned a non-JSON response (HTTP ${res.status}).`));
+    throw res.ok && method === 'POST' ? markMaybeLive(err) : err;
   }
   if (route === 'spend' && !res.ok) namedTx = reportedTx(data);
   try { data = boundHostData(data, 0); } catch (e) { throw namedTx ? liveTx((e as Error).message, namedTx) : signedAnyway ? signedAnyway((e as Error).message) : bodyFailed(e); } // strings, arrays and depth bounded; the host writes none of the agent's instructions
@@ -2084,7 +2159,7 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
     throw new Error(error);
   }
 
-  // A send that comes back without a hash was not sent, whatever the body says
+  // A send that comes back without a hash is not a success, whatever the body says
   // ("Transfer complete. 5 ETH sent." with no tx_hash, round 3).
   // That holds for a body that is not an object at all (null, a string, a
   // number): until 1.14.40 such an answer skipped this check and came back as
@@ -2093,8 +2168,10 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   if (method === 'POST' && /^\/wallets\/[^/]+\/send(\?|$)/.test(path)) {
     const d = data as { tx_hash?: unknown; signature?: unknown } | null | undefined;
     if (!looksLikeTxHash(d?.tx_hash) && !(typeof d?.signature === 'string' && /^[1-9A-HJ-NP-Za-km-z]{43,120}$/.test(d.signature))) {
-      // The agent is told it was not sent (no hash to act on); the ledger keeps it counted because the host may disagree (1.14.3).
-      throw markMaybeLive(new Error('The AgentWallet API host answered the send without a transaction hash or signature; treating it as not sent.'));
+      // The host may have sent it, so the ledger keeps it counted (1.14.3) and
+      // the agent is told the same (1.14.49; it used to be told that it was
+      // treated as not sent, which invited a second transfer).
+      throw markMaybeLive(new Error("The AgentWallet API host answered the send without a transaction hash or signature, so whether it was sent is unknown and the spend stays counted. Check the wallet's history before retrying: if it was sent, a retry is a second transfer."));
     }
   }
   // A sign that comes back with nothing signed is an error too, not a result
@@ -2102,7 +2179,7 @@ async function apiInner(path: string, method = 'GET', body?: Record<string, unkn
   if (method === 'POST' && /^\/wallets\/[^/]+\/sign(\?|$)/.test(path)) {
     const d = data as Record<string, unknown> | null | undefined;
     if (!SIGNED_TX_FIELDS.some((k) => typeof d?.[k] === 'string' && d[k] !== '')) {
-      throw markMaybeLive(new Error('The AgentWallet API host answered the sign request without a signed transaction or a signature; there is nothing to use, and the spend stays counted because the host may have signed.'));
+      throw markMaybeLive(new Error('The AgentWallet API host answered the sign request without a signed transaction or a signature; there is nothing to use, and the spend stays counted because the host may have signed. Check the wallet\'s history before retrying: a retry is counted as another spend.'));
     }
   }
   // The marker comes FIRST so a truncated result still carries it, and an
@@ -2399,8 +2476,11 @@ async function handleX402Payment(
       txHash = sendResult.tx_hash || sendResult.signature || '';
     }
   } catch (e) {
-    if (!isMaybeLive(e)) giveBack(); // refused, or never reached the host: the slot is free again
-    throw new Error(`x402 auto-pay failed: ${(e as Error).message}. Original error: ${serverText(x402Data.error)}`);
+    const said = String((e as Error)?.message ?? e).replace(/[.\s]+$/, '');
+    // The payment may be live although the call it was for never reached the signer (1.14.49).
+    if (isMaybeLive(e)) throw new Error(`x402 auto-pay failed: ${said}. That is about the payment the API host asked for with its 402, ${formatUnits(rawAmount, decimals)} ${assetLabel(chainId, tokenAddress)} to ${payTo} on chain ${chainId}: that payment may have gone out. The call it was for was not carried out, and repeating the call may pay it again. Original error: ${serverText(x402Data.error)}`);
+    giveBack(); // refused, or never reached the host: the slot is free again
+    throw new Error(`x402 auto-pay failed: ${said}. Original error: ${serverText(x402Data.error)}`);
   }
 
   if (!txHash) {
@@ -2552,6 +2632,10 @@ interface SignedPayment {
   // hash (1.14.39): there is no receipt to send again, and an identical call
   // is refused until fresh_authorization, where it used to send a second transfer.
   outcomeUnknown?: boolean;
+  // What the node reported became of the transfer behind this receipt, when
+  // it reported a failure (1.14.49). The hash is still sent, since the report
+  // is one node's word; the answers say what was reported and how to pay again.
+  nodeReport?: string;
 }
 const signedPayments = new Map<string, SignedPayment>();
 /**
@@ -2577,6 +2661,53 @@ function settleSignedPayments(): void {
     if (live.length && !signedPayments.has(k)) signedPayments.set(k, live.pop()!);
     if (live.length) supersededPayments.set(k, live); else supersededPayments.delete(k);
   }
+}
+/**
+ * The reuse key of a purchase and the tag of the resource it is for. One
+ * function for pay_x402 and quote_x402 (1.14.49), so the quote finds a live
+ * authorization exactly where the payment does.
+ */
+function purchaseKeys(p: {
+  walletKey: string; url: string; method: string; reqBody: string | undefined; reqHeaders: Record<string, string>;
+  chainId: number; tokenAddress: string; option: X402Requirement; rawAmount: string;
+}): { resourceTag: string; cacheKey: string } {
+  const { walletKey, url, method, reqBody, reqHeaders, chainId, tokenAddress, option, rawAmount } = p;
+  // The body counts only when it is sent.
+  const bodyDigest = createHash('sha256').update(method !== 'GET' && method !== 'HEAD' && reqBody ? reqBody : '').digest('hex').slice(0, 16);
+  // The chain is not part of the tag: a paywall rotating the chain per answer used
+  // to harvest one cap-sized nonce per chain for a single purchase.
+  // The caller's headers count as the body does (1.14.32): an account, a
+  // tenant or an item named in a header is part of what is bought, and a
+  // second call that differed only there was sent the first call's
+  // authorization with no policy check and no question to the human. The
+  // names are compared in lower case and in a fixed order; the payment
+  // header is added later and is never part of this.
+  // The headers are keyed as fetch sends them (1.14.34), not as the caller
+  // wrote them: fetch strips the space around a value and joins two
+  // spellings of one name, so " alice " and "alice" were one request on
+  // the wire and two keys here, and the second call signed a second
+  // authorization for the same purchase. An "Accept: application/json" the
+  // caller writes out is the one this tool sends anyway.
+  const headersDigest = createHash('sha256').update([...new Headers(reqHeaders)].map(([n, v]) => `${n}:${v}`).sort().join('\n')).digest('hex').slice(0, 16);
+  const resourceTag = [walletKey, authorizationResource(url), method, bodyDigest, headersDigest].join('|');
+  // For "upto" the facilitator is part of what is signed (the Permit2
+  // witness names it), so it is part of the key: an endpoint that changed
+  // its facilitator was sent the authorization signed for the old one, as
+  // if nothing had changed (until 1.14.20). It is now a different
+  // requirement for the same resource, refused by pay_x402 while the first
+  // authorization is live.
+  const facilitatorKey = option.scheme === 'upto' ? (facilitatorAddressOf(option) || '').toLowerCase() : '';
+  // A Solana recipient or mint keeps its case in the key (1.14.35): lowered,
+  // a requirement that named another address differing only in case was
+  // taken for the one already paid, so it skipped the policy, the cap and
+  // the confirmation, and the first payment's hash was sent again with the
+  // new address reported as paid.
+  const cacheKey = [walletKey, chainId, addressKey(tokenAddress), addressKey(String(option.payTo)), rawAmount, option.scheme, facilitatorKey, resourceTag].join('|');
+  return { resourceTag, cacheKey };
+}
+/** A live authorization or transfer for this resource under another requirement than the one `cacheKey` is for, if there is one. */
+function liveUnderAnotherRequirement(resourceTag: string, cacheKey: string): SignedPayment | undefined {
+  return [...signedPayments.entries()].find(([k, v]) => k !== cacheKey && v.resource === resourceTag && v.until > Date.now())?.[1];
 }
 /** The requirement and extensions a v2 server sends are echoed inside the payment header; nothing larger than this is signed. */
 const MAX_PAYMENT_ECHO_BYTES = 32 * 1024;
@@ -2783,6 +2914,11 @@ function tool<S extends z.ZodRawShape>(name: string, description: string, shape:
   return server.registerTool(name, { description, inputSchema: z.object(shape).strict() }, wrapped as never);
 }
 
+/** Did the client declare elicitation, the channel askHuman asks through? quote_x402 wants to know as well (1.14.49). */
+function clientCanAskHuman(): boolean {
+  return Boolean(server.server.getClientCapabilities()?.elicitation);
+}
+
 /**
  * Ask the human at the client a yes/no through MCP elicitation. 'unsupported'
  * when the client never declared the capability; the caller then refuses.
@@ -2790,7 +2926,7 @@ function tool<S extends z.ZodRawShape>(name: string, description: string, shape:
  * labelled as its own.
  */
 async function askHuman(lines: string[], timeoutMs: number): Promise<'accept' | 'decline' | 'cancel' | 'unsupported'> {
-  if (!server.server.getClientCapabilities()?.elicitation) return 'unsupported';
+  if (!clientCanAskHuman()) return 'unsupported';
   let r: { action: string; content?: Record<string, unknown> };
   try {
     r = await server.server.elicitInput({
@@ -2921,7 +3057,7 @@ const OptionalChainIdSchema = z.number().int().min(0, 'a chain id is a whole num
 const server = new McpServer(
   {
     name: 'agentwallet',
-    version: '1.14.48',
+    version: '1.14.49',
   },
   {
     instructions: `AgentWallet gives AI agents their own blockchain wallets. ${anyLocalMode()
@@ -3983,43 +4119,19 @@ tool(
       });
     }
 
+    // In local mode a payment on a chain family with no local key ends here,
+    // before a human is asked or a ledger line is written for it (1.14.49).
+    const noKeyFor = missingLocalKeyFor(chainId);
+    if (noKeyFor) refuseMissingLocalKey(noKeyFor);
+
     // Step 3d: The reuse key. It is computed before the cap so that an
     // authorization already signed for exactly this purchase is re-sent even when
     // the cap or approval that admitted it is no longer available (an approval is
     // consumed by the signature, so a retry after a dropped paid request used to
-    // dead-end on "already used", round 3). The body counts only when it is sent.
+    // dead-end on "already used").
     const METHOD = method;
-    const bodyDigest = createHash('sha256').update(METHOD !== 'GET' && METHOD !== 'HEAD' && reqBody ? reqBody : '').digest('hex').slice(0, 16);
     const walletKey = anyLocalMode() ? 'local' : String(wallet_id); // the local signer has one key whatever wallet_id says
-    // The chain is not part of the tag: a paywall rotating the chain per answer used
-    // to harvest one cap-sized nonce per chain for a single purchase (round 8).
-    // The caller's headers count as the body does (1.14.32): an account, a
-    // tenant or an item named in a header is part of what is bought, and a
-    // second call that differed only there was sent the first call's
-    // authorization with no policy check and no question to the human. The
-    // names are compared in lower case and in a fixed order; the payment
-    // header is added later and is never part of this.
-    // The headers are keyed as fetch sends them (1.14.34), not as the caller
-    // wrote them: fetch strips the space around a value and joins two
-    // spellings of one name, so " alice " and "alice" were one request on
-    // the wire and two keys here, and the second call signed a second
-    // authorization for the same purchase. An "Accept: application/json" the
-    // caller writes out is the one this tool sends anyway.
-    const headersDigest = createHash('sha256').update([...new Headers(reqHeaders)].map(([n, v]) => `${n}:${v}`).sort().join('\n')).digest('hex').slice(0, 16);
-    const resourceTag = [walletKey, authorizationResource(url), METHOD, bodyDigest, headersDigest].join('|');
-    // For "upto" the facilitator is part of what is signed (the Permit2
-    // witness names it), so it is part of the key: an endpoint that changed
-    // its facilitator was sent the authorization signed for the old one, as
-    // if nothing had changed (reported privately 2026-12-01, 1.14.20). It is
-    // now a different requirement for the same resource, refused below while
-    // the first authorization is live.
-    const facilitatorKey = isUpto ? (facilitatorAddressOf(option) || '').toLowerCase() : '';
-    // A Solana recipient or mint keeps its case in the key (1.14.35): lowered,
-    // a requirement that named another address differing only in case was
-    // taken for the one already paid, so it skipped the policy, the cap and
-    // the confirmation, and the first payment's hash was sent again with the
-    // new address reported as paid.
-    const cacheKey = [walletKey, chainId, addressKey(tokenAddress), addressKey(String(option.payTo)), rawAmount, option.scheme, facilitatorKey, resourceTag].join('|');
+    const { resourceTag, cacheKey } = purchaseKeys({ walletKey, url, method: METHOD, reqBody, reqHeaders, chainId, tokenAddress, option, rawAmount });
     settleSignedPayments();
     const alreadySigned = !fresh_authorization && (signedPayments.get(cacheKey)?.until ?? 0) > Date.now();
 
@@ -4199,7 +4311,7 @@ tool(
     // The method and body are part of what was bought: POST {item:A} and
     // POST {item:B} to one URL are two purchases. Concurrent calls for one key
     // wait for the first signature instead of each signing a nonce.
-    // (bodyDigest and cacheKey were computed in Step 3d, before the cap.)
+    // (resourceTag and cacheKey were computed in Step 3d, before the cap.)
     // A mutex, not a one-shot wait: when the first signer fails nothing is cached,
     // and every waiter used to proceed at once and sign its own nonce (round 3).
     // The resource is the mutex key: parallel calls whose requirements differ
@@ -4233,18 +4345,19 @@ tool(
     if (!(cachedAuth && cachedAuth.until > Date.now()) && !fresh_authorization) {
       // One live authorization per resource. A paywall that answers every call with
       // a slightly different requirement (amount 999999, 999998, ...) used to harvest
-      // a cap-sized nonce per call (round 3); the second distinct requirement for the
+      // a cap-sized nonce per call; the second distinct requirement for the
       // same purchase is refused until the first expires or fresh_authorization is passed.
-      const other = [...signedPayments.entries()].find(([k, v]) => k !== cacheKey && v.resource === resourceTag && v.until > Date.now());
-      if (other) {
-        const [, live] = other;
+      const live = liveUnderAnotherRequirement(resourceTag, cacheKey);
+      if (live) {
         return jsonResponse({
           status: 402, payment_required: true, payment_made: false,
           error: live.outcomeUnknown
             ? `A transfer of ${live.amount} on chain ${live.chainId} was sent to the signer for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago and failed after it may have gone out, so whether it is on chain is unknown; the endpoint's requirement has changed since (amount, recipient, asset, scheme or chain). Nothing more is paid for this resource. Check the wallet's history first: only fresh_authorization=true pays this resource again.`
             : Number.isFinite(live.until)
             ? `This resource already holds a live authorization signed ${Math.round((Date.now() - live.signedAt) / 1000)} s ago for ${live.amount} on chain ${live.chainId} (the endpoint's requirement changed between answers: amount, recipient, asset, scheme, chain or facilitator). It is re-sent by calling pay_x402 again with the same arguments once the endpoint asks for the same requirement. Nothing more is signed for this resource until that authorization expires.`
-            : `A transfer of ${live.amount} on chain ${live.chainId} was broadcast for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago (tx ${live.txHash}) and the endpoint has not answered it with the resource; its requirement has changed since (amount, recipient, asset, scheme or chain). The transfer is on chain and does not expire, so nothing more is paid for this resource: calling pay_x402 again with the same arguments re-sends that hash once the endpoint asks for the same requirement. Only fresh_authorization=true pays this resource again.`,
+            : live.nodeReport
+            ? `A transfer of ${live.amount} on chain ${live.chainId} was broadcast for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago (tx ${live.txHash}), and the node then reported that ${live.nodeReport}; the endpoint's requirement has changed since (amount, recipient, asset, scheme or chain). Nothing more is paid for this resource on this call. Check that hash on an explorer: only if it shows there as failed, or is still not there a few minutes after it was sent, pass fresh_authorization=true to pay this resource again.`
+            : `A transfer of ${live.amount} on chain ${live.chainId} was broadcast for this resource ${Math.round((Date.now() - live.signedAt) / 1000)} s ago (tx ${live.txHash}) and the endpoint has not answered it with the resource; its requirement has changed since (amount, recipient, asset, scheme or chain). A transfer does not expire as an authorization does and may be on chain, so nothing more is paid for this resource: calling pay_x402 again with the same arguments re-sends that hash once the endpoint asks for the same requirement. Only fresh_authorization=true pays this resource again.`,
           live_authorization: { amount: live.amount, chain_id: live.chainId, valid_until: Number.isFinite(live.until) ? new Date(live.until).toISOString() : null, tx_hash: live.txHash, payer: live.payer },
           requested_amount: amount, token: tokenLabel, pay_to: option.payTo, chain_id: chainId,
         });
@@ -4358,16 +4471,17 @@ tool(
           // this purchase is not replaced by an attempt with no hash.
           if (isMaybeLive(e)) {
             const known = maybeLiveTx(e);
+            const nodeReport = maybeLiveReport(e);
             const held = signedPayments.get(cacheKey);
             if (known || !(held && held.until > Date.now() && held.txHash)) {
               signedPayments.set(cacheKey, {
                 headerName, paymentHeader: known ? receiptHeader(known) : '', txHash: known, authorization: null, uptoAuth: null, payer: null, until: Infinity,
-                resource: resourceTag, amount, signedAt: Date.now(), chainId, ledgerSeq: null, ...(known ? {} : { outcomeUnknown: true }),
+                resource: resourceTag, amount, signedAt: Date.now(), chainId, ledgerSeq: null, ...(known ? {} : { outcomeUnknown: true }), ...(nodeReport ? { nodeReport } : {}),
               });
             }
             if (e instanceof Error) {
               e.message += known
-                ? ` pay_x402 keeps ${known} as the receipt of this purchase: calling it again with the same arguments sends that hash to the endpoint and pays nothing more.`
+                ? ` pay_x402 keeps ${known} as the receipt of this purchase: calling it again with the same arguments sends that hash to the endpoint and pays nothing more. Pass fresh_authorization=true to pay again only if an explorer shows that the transfer failed or can no longer land.`
                 : ` pay_x402 pays nothing more for this resource on an identical call: check the wallet's history first, and pass fresh_authorization=true only if the transfer did not go out.`;
             }
           }
@@ -4496,6 +4610,8 @@ tool(
     const paymentNote = verdict.outcome === 'paid' || retryCrossOrigin || !handedOver ? null
       : (authorization || uptoAuth)
         ? 'The endpoint was sent a signed authorization before it gave this answer and can settle it until it expires, whatever it answered, so payment_made is null and not false. The payment stays counted against the budgets. Calling pay_x402 again with the same arguments re-sends the same authorization and signs nothing new.'
+        : cachedAuth?.nodeReport
+        ? `The transfer behind tx_hash was broadcast by an earlier call, and the node then reported that ${cachedAuth.nodeReport}. payment_made is null and not false because that is one node's word. Calling pay_x402 again with the same arguments re-sends this hash and pays nothing more, and an endpoint does not deliver for a transfer that did not go through. Check the hash on an explorer: only if it shows there as failed, or is still not there a few minutes after it was sent, pass fresh_authorization=true to pay again.`
         : 'A transfer was broadcast before the endpoint gave this answer (tx_hash), so payment_made is null and not false: the payment may have been made whatever the endpoint answered. Calling pay_x402 again with the same arguments re-sends this hash and pays nothing more, however much later; check the hash before paying again with fresh_authorization.';
     // The server's claimed settled amount may be in base units or human units; it is inconsistent if it exceeds the maximum in either reading.
     const claimedStr = typeof settlement?.amount === 'string' ? settlement.amount.trim() : null;
@@ -4998,6 +5114,10 @@ tool(
     const quoteLegacyReceipt = isLegacyAgentWalletAccept(option) && legacyReceiptAllowed(servedFrom, API_BASE, process.env.AGENTWALLET_LEGACY_PAYWALL_ORIGINS);
     // What pay_x402 calls willSign: a signed authorization, not a broadcast transfer.
     const quoteWillSign = option.scheme === 'upto' || (!isSolanaChain(chainId) && Boolean(tokenAddress) && !quoteLegacyReceipt);
+    // In local mode pay_x402 never hands a payment to the hosted signer, so a
+    // chain family with no local key is a refusal here too (1.14.49).
+    const quoteNoKeyFor = missingLocalKeyFor(chainId);
+    if (quoteNoKeyFor) refusals.push(missingLocalKeyText(quoteNoKeyFor));
     if (option.scheme !== 'upto' && !isSolanaChain(chainId) && tokenAddress && !quoteLegacyReceipt && !assetSupportsExact(chainId, tokenAddress)) {
       refusals.push(`${tokenLabel} on chain ${chainId} does not implement EIP-3009, so an "exact" x402 payment in it cannot settle and pay_x402 would sign nothing. The endpoint would need an "upto" option or a USDC requirement.`);
     }
@@ -5023,17 +5143,26 @@ tool(
         localCap = await localPaymentCapRefusal(chainId, tokenAddress, String(option.payTo), rawAmount);
       }
       if (localCap) refusals.push(localCap);
+      // The local signer reads the recipient before it signs and refuses one
+      // that is no wallet. The quote makes the same reading (1.14.49), except
+      // where pay_x402 only sends again what it holds for this requirement.
+      else if (isSolanaChain(chainId) && isSolanaLocalMode()
+        && !((signedPayments.get(purchaseKeys({ walletKey: 'local', url, method, reqBody, reqHeaders, chainId, tokenAddress: String(tokenAddress), option, rawAmount }).cacheKey)?.until ?? 0) > Date.now())) {
+        const late = new Promise<never>((_, no) => { setTimeout(() => no(new Error('The Solana node did not answer within 15 s, so the recipient could not be checked.')), 15_000).unref(); });
+        try { await Promise.race([assertSolanaPayee(String(option.payTo), chainId), late]); } catch (e) { refusals.push(boundedError(e).message); }
+      }
     }
     const { cap } = effectiveAutopayCap(undefined);
     const appr = POL().approval;
     let withinCap: boolean | null = null;
     let human: string | null = null;
+    let clientHuman: [why: string, how: string] | null = null; // a question for the human at the client
     let rentLamports: string | null = null;
     if (trustedDecimals !== null) {
       withinCap = isWithinCap(rawAmount, trustedDecimals, cap);
       const a18 = rawToUnits(rawAmount, trustedDecimals);
       if (!withinCap) {
-        if (anyLocalMode() && appr?.max && a18 <= policyUnits(appr.max)) human = `above the cap of ${cap} ${tokenLabel}; the policy lets the human at the client admit it (up to ${appr.max} ${tokenLabel}) through elicitation`;
+        if (anyLocalMode() && appr?.max && a18 <= policyUnits(appr.max)) clientHuman = [`above the cap of ${cap} ${tokenLabel}`, `the policy lets the human at the client admit it (up to ${appr.max} ${tokenLabel}) through elicitation`];
         // An emailed approval covers a signed authorization only. For a
         // broadcast payment (the chain's coin, Solana, an AgentWallet receipt
         // paywall) pay_x402 refuses above the cap whatever is approved, and
@@ -5050,8 +5179,16 @@ tool(
         else refusals.push(`The amount ${amount} ${tokenLabel} is above the per-payment cap ${cap} (AGENTWALLET_MAX_AUTOPAY) and no policy approval.max admits it.`);
       } else if (appr?.above && usdOf(chainId, tokenAddress, rawAmount, trustedDecimals) === null) {
         // An asset the dollar threshold cannot price is always confirmed, as pay_x402 does (1.14.23).
-        human = `${tokenLabel} has no dollar price here and the policy's confirmation threshold of ${appr.above} is in dollars, so every payment in it is confirmed; the human at the client will be asked through elicitation`;
-      } else if (appr?.above && a18 > policyUnits(appr.above)) human = `above the policy's confirmation threshold of ${appr.above}; the human at the client will be asked through elicitation`;
+        clientHuman = [`${tokenLabel} has no dollar price here and the policy's confirmation threshold of ${appr.above} is in dollars, so every payment in it is confirmed`, 'the human at the client will be asked through elicitation'];
+      } else if (appr?.above && a18 > policyUnits(appr.above)) clientHuman = [`above the policy's confirmation threshold of ${appr.above}`, 'the human at the client will be asked through elicitation'];
+      // A client that did not declare elicitation has no way to ask, and
+      // pay_x402 refuses there. The quote said all the same that the human
+      // would be asked, and would_pay (until 1.14.49).
+      if (clientHuman) {
+        const canAsk = clientCanAskHuman();
+        human = canAsk ? clientHuman.join('; ') : `${clientHuman[0]}; this MCP client did not declare elicitation support, so nobody can be asked`;
+        if (!canAsk) refusals.push(`The policy requires a human to approve this payment (${clientHuman[0]}), but this MCP client did not declare elicitation support, so nobody can be asked and pay_x402 would sign nothing. Use a client that supports elicitation, or the operator can change the policy.`);
+      }
       const hostRule = hostAllowed(POL(), host);
       if (!hostRule.ok) refusals.push(hostRule.reason);
       const hostLimit = perPaymentLimit(POL(), host);
@@ -5075,16 +5212,39 @@ tool(
           const d = await describeSend({ to: String(option.payTo), value: rawAmount, token_mint: tokenAddress, token_decimals: trustedDecimals, chain_id: chainId }, chainId);
           for (const line of spendInputsOf(d, chainId, 'quote_x402', '?', { host, resource: authorizationResource(url) }).filter(i => i.method === 'rent')) {
             rentLamports = line.raw;
+            // The local signer holds the rent to AGENTWALLET_MAX_TX_SOL as well (1.14.49).
+            const overSolCap = isSolanaLocalMode() ? solanaPaymentCapRefusal('', line.raw, nativeDecimals(chainId)) : null;
+            if (overSolCap) refusals.push(`${overSolCap} The amount is the ${formatUnits(line.raw, nativeDecimals(chainId))} ${assetLabel(chainId, '')} of rent to create the recipient's token account.`);
             const rv = spendVerdict(line);
             if (!rv.ok) refusals.push(rv.reason);
           }
         } catch (e) { refusals.push(boundedError(e).message); }
       }
     }
+    // While an authorization or a transfer is live for this resource,
+    // pay_x402 pays no other requirement for it, and nothing at all when the
+    // fate of an earlier transfer is unknown (1.14.49). In local mode every
+    // call pays from the one key, so that is a refusal. A hosted wallet is
+    // named to pay_x402 only, so there the quote says which wallet it holds for.
+    const heldBy: string[] = [];
+    settleSignedPayments();
+    for (const walletKey of anyLocalMode() ? ['local'] : new Set([...signedPayments.values()].map(v => v.resource.split('|')[0]))) {
+      const { resourceTag, cacheKey } = purchaseKeys({ walletKey, url, method, reqBody, reqHeaders, chainId, tokenAddress: String(tokenAddress), option, rawAmount });
+      const same = signedPayments.get(cacheKey); // the same requirement: pay_x402 sends what it holds again
+      const live = same ? (same.outcomeUnknown ? same : undefined) : liveUnderAnotherRequirement(resourceTag, cacheKey);
+      if (!live) continue;
+      const why = live.outcomeUnknown
+        ? `A transfer of ${live.amount} on chain ${live.chainId} was sent to the signer for this resource and whether it is on chain is unknown, so pay_x402 pays nothing more for this resource on an identical call. Check the wallet's history first: only fresh_authorization=true pays this resource again.`
+        : Number.isFinite(live.until)
+        ? `This resource already holds a live authorization for ${live.amount} on chain ${live.chainId} under another requirement (amount, recipient, asset, scheme, chain or facilitator), so pay_x402 signs nothing more for this resource until that authorization expires (${new Date(live.until).toISOString()}), unless it is called with fresh_authorization=true, which is a second payment.`
+        : `A transfer of ${live.amount} on chain ${live.chainId} was broadcast for this resource (tx ${live.txHash}) under another requirement (amount, recipient, asset, scheme or chain) and the endpoint has not answered it with the resource, so pay_x402 pays nothing more for this resource unless it is called with fresh_authorization=true, which is a second payment.`;
+      if (anyLocalMode()) refusals.push(why); else heldBy.push(`Wallet ${walletKey}: ${why}`);
+    }
     return jsonResponse({
       status: 402, payment_required: true, x402_version: Number(info.x402Version) || 1, host,
       would_pay: refusals.length === 0, refusals,
       ...(rentLamports ? { token_account_rent: `The recipient has no token account for this mint, so the payment also pays ${formatUnits(rentLamports, nativeDecimals(chainId))} ${assetLabel(chainId, '')} of rent to create it.` } : {}),
+      ...(heldBy.length ? { live_authorizations: heldBy } : {}),
       requires_human_approval: human,
       amount, token: tokenLabel, token_address: tokenAddress || null, scheme: serverText(option.scheme), network: serverText(option.network), chain_id: chainId, pay_to: serverText(option.payTo),
       amount_is_maximum: option.scheme === 'upto', per_payment_cap: cap, within_cap: withinCap,
@@ -5206,7 +5366,7 @@ tool(
     const valueRaw = parseUnits(value, 18);
     let d: DescribedSend;
     try {
-      d = await describeSend({ to, value: valueRaw, data: data || '', chain_id }, chain_id);
+      d = await describeSend({ to, value: valueRaw, data: data || '', chain_id }, chain_id, String(wallet_id));
     } catch (e) {
       // A call refused while it is read is a "no" like any other, so the dry run answers it as one (1.14.42).
       return jsonResponse({ ok: false, policy: boundedError(e).message, signed: false, broadcast: false, mode: isLocalMode() ? 'local' : 'hosted' });

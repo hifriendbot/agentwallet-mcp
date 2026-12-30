@@ -11,7 +11,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
-import { encryptKeyfile, decryptKeyfile, secretsEqual } from './keyfile.js';
+import { encryptKeyfile, decryptKeyfile, secretFileError, secretsEqual } from './keyfile.js';
 
 function prompt(question: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -32,7 +32,9 @@ export async function runEncryptKeyfile(args: string[]): Promise<void> {
     return;
   }
   if (existsSync(output)) { console.error(`Refusing to overwrite ${output}; choose a new path.`); process.exitCode = 2; return; }
-  const material = readFileSync(input, 'utf8').trim();
+  let material: string;
+  // The key itself may have been typed where its file belongs; the error printed it (until 1.14.49).
+  try { material = readFileSync(input, 'utf8').trim(); } catch (e) { console.error(secretFileError('<plain-keyfile>', input, e, ', and a key has to be saved to a file first')); process.exitCode = 1; return; }
   if (!material) { console.error(`${input} is empty.`); process.exitCode = 2; return; }
   const hex = material.replace(/^0x/, '');
   const family: 'evm' | 'solana' | undefined = /^[0-9a-fA-F]{64}$/.test(hex) ? 'evm' : material.startsWith('[') || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(material) || /^[A-Za-z0-9+/=]{80,100}$/.test(material) ? 'solana' : undefined;
