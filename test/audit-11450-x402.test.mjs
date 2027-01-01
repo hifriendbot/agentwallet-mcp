@@ -230,7 +230,7 @@ async function neverThere() {
     assert.equal(signed, 0);
   });
   await check('a node that stops answering: the call ends, nothing is signed, and the answer does not claim a figure', () => {
-    assert.match(said(stuck), /34 s later the allowance could not be read\. This payment was not signed/, show(stuck));
+    assert.match(said(stuck), /34 s later the allowance could not be read \([^)]+\)\. This payment was not signed/, show(stuck));
     assert.doesNotMatch(said(stuck), /amount 0 first/);
     assert.ok(took < 50_000, `${took} ms`);
   });

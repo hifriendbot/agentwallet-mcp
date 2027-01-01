@@ -447,20 +447,18 @@ try {
     const q0 = await s.call(quote('/upto/500000/fits'));
     const p0 = await s.call(pay('/upto/500000/fits'));
     const approvalsThen = c.approvals.length;
-    c.used.add(nonceOf('/upto/500000/fits')); c.allowance[USDC] = 500_000n;
     const q = await s.call(quote('/upto/600000/two'));
     const p = await s.call(pay('/upto/600000/two'));
-    await check('local key: a payment the allowance covers by itself goes out under it where an approval for them all is above AGENTWALLET_MAX_TX_TOKEN', () => {
-      assert.equal(q0.would_pay, true, show(q0)); assert.match(q0.needs_permit2_allowance, /No approval would be sent, because one that covers them all is above AGENTWALLET_MAX_TX_TOKEN/);
-      assert.equal(p0.payment_made, true, show(p0)); assert.match(p0.permit2_allowance_note, /covering them all takes 1\.1\..*because one that covers them all is above AGENTWALLET_MAX_TX_TOKEN/);
-      assert.equal(approvalsThen, 1);
+    await check('local key: that holds for a payment the allowance covers by itself too, since the earlier one can use it up', () => {
+      for (const t of [q0.refusals.join(' '), said(p0)]) assert.match(t, /AGENTWALLET_MAX_TX_TOKEN/, t);
+      assert.equal(q0.would_pay, false); assert.equal(approvalsThen, 1);
     });
-    await check('local key: otherwise an approval that is above the cap as a whole is a refusal in the quote, as it is in the payment', () => {
+    await check('local key: an approval that is above the cap as a whole is a refusal in the quote, as it is in the payment', () => {
       assert.equal(one.payment_made, true, show(one));
       assert.match(said(p), /AGENTWALLET_MAX_TX_TOKEN/, show(p));
       assert.equal(q.would_pay, false, show(q));
       assert.match(q.refusals.join(' '), /AGENTWALLET_MAX_TX_TOKEN.*The amount is the Permit2 approval of 1\.2 USDC that pay_x402 would send first: this payment \(at most 0\.6\) shares one allowance with earlier/, show(q.refusals));
-      assert.match(q.needs_permit2_allowance, /AGENTWALLET_MAX_TX_TOKEN holds for that approval as a whole\. The allowance is 0\.5 USDC now, and 1\.2 USDC is needed\./, q.needs_permit2_allowance);
+      assert.match(q.needs_permit2_allowance, /AGENTWALLET_MAX_TX_TOKEN holds for that approval as a whole\. The allowance is 0\.6 USDC now, and 1\.2 USDC is needed\./, q.needs_permit2_allowance);
     });
     c.used.add(nonceOf('/upto/600000/one')); c.allowance[USDC] = 0n;
     const q2 = await s.call(quote('/upto/600000/two'));

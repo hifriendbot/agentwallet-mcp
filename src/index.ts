@@ -4395,13 +4395,13 @@ async function permit2Cover(payer: string, chainId: number, token: string, raw: 
  * all that can be settled. 'approve': it is set to `need`. A token that
  * changes an allowance only from 0 refuses that while one stands: there it
  * is 'shared' when the allowance covers this payment by itself, and 'reset'
- * when it does not. It is 'shared' as well where the local token cap refuses
- * the approval that would cover them all.
+ * when it does not. Where the local token cap refuses the approval
+ * the payment is refused too: under an allowance the earlier ones can use up,
+ * it could be handed over and never settled.
  */
 async function permit2Step(payer: string, chainId: number, token: string, raw: bigint): Promise<{ allowance: bigint; need: bigint; step: 'none' | 'approve' | 'shared' | 'reset' }> {
   const { allowance, need } = await permit2Cover(payer, chainId, token, raw);
   const step = allowance >= need ? 'none' : allowance === 0n || !approvesFromZeroOnly(chainId, token) ? 'approve' : allowance >= raw ? 'shared' : 'reset';
-  if (step === 'approve' && allowance >= raw && isLocalMode() && await localPaymentCapRefusal(chainId, token, permit2Address(chainId), need.toString())) return { allowance, need, step: 'shared' };
   return { allowance, need, step };
 }
 
@@ -5009,7 +5009,7 @@ tool(
         }
         if (step === 'shared') {
           permit2Shared = `The Permit2 allowance of ${tokenLabel} on chain ${chainId} is ${inUnits(allowance)}. It covers this payment by itself, but it is shared with earlier "upto" authorizations of this server that have not settled yet, and covering them all takes ${inUnits(need)}. What one of them takes is not there for the others, so one of them may fail to settle. ` +
-            `No approval was sent, because ${approvalCapped ? 'one that covers them all is above AGENTWALLET_MAX_TX_TOKEN' : `${tokenLabel} lets an allowance that is not 0 be changed only to 0`}.` + (approvalCapped ? '' : ` To cover them all, call approve_permit2 with amount 0 and, once that is mined, with amount ${inUnits(need)}.${PERMIT2_ZERO_COST}`);
+            `No approval was sent, because ${tokenLabel} lets an allowance that is not 0 be changed only to 0.` + (approvalCapped ? '' : ` To cover them all, call approve_permit2 with amount 0 and, once that is mined, with amount ${inUnits(need)}.${PERMIT2_ZERO_COST}`);
         }
         uptoAuth = buildUptoAuthorization(payer, option);
         // The reads above wait on the API host and the node. The signal was
@@ -5811,7 +5811,7 @@ tool(
           const inUnits = (raw: bigint): string => `${formatUnits(raw.toString(), quoteDecimals)} ${tokenLabel}`;
           permit2Says = !plan ? ' The allowance could not be read for this quote.'
             : ` The allowance is ${inUnits(plan.allowance)} now` + (plan.step === 'none' ? ', which is enough.'
-              : plan.step === 'shared' ? `: enough for this payment by itself, and shared with the earlier ones, which together need ${inUnits(plan.need)}. No approval would be sent, because ${approvesFromZeroOnly(chainId, tokenAddress) ? `${tokenLabel} lets an allowance that is not 0 be changed only to 0` : 'one that covers them all is above AGENTWALLET_MAX_TX_TOKEN'}.`
+              : plan.step === 'shared' ? `: enough for this payment by itself, and shared with the earlier ones, which together need ${inUnits(plan.need)}. No approval would be sent, because ${tokenLabel} lets an allowance that is not 0 be changed only to 0.`
               : `, and ${inUnits(plan.need)} is needed.`);
           if (plan?.step === 'approve' || plan?.step === 'reset') localCap = await permit2ApprovalCapRefusal(chainId, tokenAddress, plan.need, inUnits(plan.need), amount);
           if (plan?.step === 'reset' && !localCap) refusals.push(`This payment needs a Permit2 allowance of ${inUnits(plan.need)}. It is ${inUnits(plan.allowance)} now, and ${tokenLabel} lets an allowance that is not 0 be changed only to 0, so pay_x402 would sign nothing. Call approve_permit2 with amount 0 first.${plan.need > BigInt(rawAmount) ? PERMIT2_ZERO_COST : ''}`);
