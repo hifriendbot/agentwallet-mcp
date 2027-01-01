@@ -343,7 +343,7 @@ async function custodian({ allowance }) {
         const isAllowance = String(body.data || '').toLowerCase().startsWith('0xdd62ed3e');
         return res.end(JSON.stringify({ result: isAllowance ? '0x' + word(allowance) : '0x' }));
       }
-      if (req.method === 'POST' && req.url === '/wallets/1/send') { seen.approvals.push(body); return res.end(JSON.stringify({ success: true, tx_hash: '0x' + 'c7'.repeat(32), chain_id: 8453 })); }
+      if (req.method === 'POST' && req.url === '/wallets/1/send') { seen.approvals.push(body); allowance = BigInt('0x' + body.data.slice(74, 138)); /* mined at once (1.14.50) */ return res.end(JSON.stringify({ success: true, tx_hash: '0x' + 'c7'.repeat(32), chain_id: 8453 })); }
       if (req.method === 'POST' && req.url === '/wallets/1/x402/permit2') { seen.permit2++; res.statusCode = 403; return res.end(JSON.stringify({ error: 'Daily spending limit exceeded' })); }
       res.end(JSON.stringify({ ok: true }));
     });

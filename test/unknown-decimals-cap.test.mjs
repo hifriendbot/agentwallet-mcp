@@ -15,7 +15,10 @@
  * is never larger than the true one.
  *
  * This test pins the unresolvable case, which is what the reporter exploited:
- * an unknown token on an unreachable RPC must fail closed, not open.
+ * an unknown token on an unreachable RPC must fail closed, not open. Since
+ * 1.14.50 such a transfer is refused whatever its amount, because the number
+ * may be the id of an NFT; the floor of 0 decimals holds where the operator
+ * lets it through with AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1.
  *
  * Run with: node test/unknown-decimals-cap.test.mjs
  */
@@ -40,6 +43,15 @@ process.env[`AGENTWALLET_RPC_${CHAIN}`] = 'http://127.0.0.1:1/dead';
 const { localSend } = await import('../build/local-wallet.js');
 
 let passed = 0;
+
+// With the switch off, one base unit and ten million are refused alike.
+for (const amount of [1n, 10000000n]) {
+  const data = encodeFunctionData({ abi: ABI, functionName: 'transfer', args: [RECIP, amount] });
+  await assert.rejects(localSend(CHAIN, UNKNOWN_TOKEN, 0n, data), /gave no usable reply when asked for its decimals\(\).*AGENTWALLET_TOKEN_DECIMALS/);
+  passed++;
+  console.log(`  ok - refuses ${amount} base units of a token whose decimals could not be asked`);
+}
+process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS = '1';
 
 /**
  * 10,000,000 base units. Under the old code this passed a cap of 10, because
@@ -92,6 +104,8 @@ let passed = 0;
   passed++;
   console.log('  ok - allows an amount exactly at the cap');
 }
+
+delete process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS;
 
 // Negative control: a known 6-decimal token still uses its registry value, so
 // the fix did not turn every cap into a 0-decimal cap.

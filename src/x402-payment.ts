@@ -80,19 +80,27 @@ export const TRUSTED_DECIMALS: Record<number, Record<string, number>> = {
 /* exact: false marks a stablecoin that does not implement EIP-3009 (checked on
    chain 2026-10-04: USDT, DAI and USDbC have no authorizationState), so an
    "exact" x402 requirement naming it can never settle; such assets still work
-   for "upto" through Permit2. Absent means true. */
+   for "upto" through Permit2. Absent means true. A chain's wrapped coin is a
+   WETH9 contract, which has no such function either (1.14.50). */
 export function assetSupportsExact(chainId: number, asset: string): boolean {
   const key = asset.toLowerCase();
+  if (key === wrappedNativeAddress(chainId)) return false;
   const hit = KNOWN_ASSETS.find(a => a.chainId === chainId && a.address === key);
   return hit ? hit.exact !== false : true;
 }
-export const KNOWN_ASSETS: ReadonlyArray<{ chainId: number; address: string; symbol: string; stable: boolean; exact?: boolean }> = [
+/* approveFromZero: true marks a token whose approve() fails unless the
+   allowance or the new amount is 0, so an allowance that stands can only be
+   set to 0 (1.14.50). */
+export function approvesFromZeroOnly(chainId: number, asset: string): boolean {
+  return KNOWN_BY_KEY.get(assetKey(chainId, asset))?.approveFromZero === true;
+}
+export const KNOWN_ASSETS: ReadonlyArray<{ chainId: number; address: string; symbol: string; stable: boolean; exact?: boolean; approveFromZero?: boolean }> = [
   { chainId: 1, address: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48', symbol: 'USDC', stable: true },
-  { chainId: 1, address: '0xdac17f958d2ee523a2206206994597c13d831ec7', symbol: 'USDT', stable: true, exact: false },
+  { chainId: 1, address: '0xdac17f958d2ee523a2206206994597c13d831ec7', symbol: 'USDT', stable: true, exact: false, approveFromZero: true },
   { chainId: 1, address: '0x6b175474e89094c44da98b954eedeac495271d0f', symbol: 'DAI', stable: true, exact: false },
   { chainId: 8453, address: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913', symbol: 'USDC', stable: true },
   { chainId: 8453, address: '0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca', symbol: 'USDbC', stable: true, exact: false },
-  { chainId: 8453, address: '0x4200000000000000000000000000000000000006', symbol: 'WETH', stable: false },
+  { chainId: 8453, address: '0x4200000000000000000000000000000000000006', symbol: 'WETH', stable: false, exact: false },
   { chainId: 137, address: '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', symbol: 'USDC', stable: true },
   { chainId: 137, address: '0xc2132d05d31c914a87c6611c10748aeb04b58e8f', symbol: 'USDT0', stable: true, exact: false },
   { chainId: 43114, address: '0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e', symbol: 'USDC', stable: true },
@@ -288,6 +296,7 @@ export function pinnedDecimals(chainId: number, token: string): number | null {
   if (!pinCache || pinCache.raw !== raw) pinCache = { raw, pins: parseDecimalPins(raw) };
   const evm = pinCache.pins.get(`${chainId}:${token.toLowerCase()}`);
   if (typeof evm === 'number') return evm;
+  if (!SOLANA_CHAIN_IDS.has(chainId)) return null; // a mint is pinned on the Solana chains only (1.14.50)
   const spl = pinCache.pins.get(`spl:${chainId}:${token}`) ?? pinCache.pins.get(`spl:${token}`);
   return typeof spl === 'number' ? spl : null;
 }
@@ -303,7 +312,10 @@ export function lookupTrustedDecimals(chainId: number, token: string): number | 
   // The token contract through which a chain's own coin moves (1.14.42).
   const coin = nativeCoinToken(chainId, token);
   if (coin) return coin.decimals;
-  const spl = TRUSTED_SPL_DECIMALS[token];
+  // A mint has these decimals on a Solana chain. They were answered for any
+  // chain, so a listing that named a mint on an EVM chain was shown a price
+  // in them (until 1.14.50).
+  const spl = SOLANA_CHAIN_IDS.has(chainId) ? TRUSTED_SPL_DECIMALS[token] : undefined;
   if (typeof spl === 'number') return spl;
   const forChain = TRUSTED_DECIMALS[chainId];
   if (!forChain) return null;

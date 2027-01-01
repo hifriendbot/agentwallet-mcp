@@ -119,6 +119,16 @@ export function permit2ApproveCalldata(amountRaw?: string, chainId = 8453): `0x$
   return ('0x095ea7b3' + pad(permit2Address(chainId)) + word) as `0x${string}`;
 }
 
+/** nonceBitmap(owner, word) calldata: the word of Permit2's record that holds this nonce. */
+export function permit2NonceCalldata(owner: string, nonce: string): `0x${string}` {
+  return ('0x4fe02b44' + pad(owner) + (BigInt(nonce) >> 8n).toString(16).padStart(64, '0')) as `0x${string}`;
+}
+
+/** Was the nonce used (settled or cancelled), by the word nonceBitmap answered? null when the answer is no such word. */
+export function permit2NonceUsed(hex: string, nonce: string): boolean | null {
+  return /^0x[0-9a-fA-F]{64}$/.test(hex) ? ((BigInt(hex) >> (BigInt(nonce) & 255n)) & 1n) === 1n : null;
+}
+
 export function decodeUint(hex: string): bigint {
   const h = (hex || '').replace(/^0x/, '');
   return h && /^[0-9a-fA-F]+$/.test(h) ? BigInt('0x' + h) : 0n;

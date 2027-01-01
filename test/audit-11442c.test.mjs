@@ -151,7 +151,7 @@ const api = createServer((req, res) => {
 await new Promise((r) => api.listen(0, '127.0.0.1', r));
 const hosted = (extra = {}) => cleanEnv({ AGENTWALLET_API_URL: `http://127.0.0.1:${api.address().port}`, AGENTWALLET_USER: 'u', AGENTWALLET_PASS: 'p', ...extra });
 
-/* A node for local mode: /<tag>/. The Permit2 allowance is always 0. */
+/* A node for local mode: /<tag>/. The Permit2 allowance is 0 until an approval is broadcast for the tag. */
 const ORACLE = '0x420000000000000000000000000000000000000f';
 const broadcast = [];
 const evm = createServer((req, res) => {
@@ -171,7 +171,7 @@ const evm = createServer((req, res) => {
         case 'eth_maxPriorityFeePerGas': case 'eth_gasPrice': return ok('0xf4240');
         case 'eth_getBlockByNumber': return ok({ number: '0x1', baseFeePerGas: '0xf4240', timestamp: '0x1', gasLimit: '0x1c9c380', gasUsed: '0x0', hash: '0x' + '11'.repeat(32), parentHash: '0x' + '00'.repeat(32), transactions: [] });
         case 'eth_sendRawTransaction': broadcast.push({ tag, raw: m.params[0] }); return ok(keccak256(m.params[0]));
-        case 'eth_call': return ok(String(m.params[0]?.data || '').startsWith('0x313ce567') ? word(6) : word(0));
+        case 'eth_call': return ok(String(m.params[0]?.data || '').startsWith('0x313ce567') ? word(6) : String(m.params[0]?.data || '').startsWith('0xdd62ed3e') && broadcast.some((b) => b.tag === tag) ? word(10000) : word(0));
         default: return { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: `mock: ${m.method} not served` } };
       }
     };

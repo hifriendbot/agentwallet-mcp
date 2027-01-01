@@ -102,6 +102,7 @@ export function getSolanaKeypair(): Keypair {
         if (mode & 0o077) console.error(`AgentWallet MCP: warning, AGENTWALLET_SOLANA_KEYFILE ${file} is readable by other users (mode ${mode.toString(8)}); chmod 600 it.`);
       }
       raw = openKeyfile(readFileSync(file, 'utf8')); // an encrypted keyfile is opened with the configured passphrase
+      if (!raw.trim()) throw new Error('the file is empty.');
     } catch (e) {
       throw new Error(secretFileError('AGENTWALLET_SOLANA_KEYFILE', file, e, ', and a key belongs in AGENTWALLET_SOLANA_KEY'));
     }
@@ -154,8 +155,22 @@ export function resolveSolanaRpc(chainId = 900): string {
   throw new Error(`No Solana RPC for chain ${chainId}. Set AGENTWALLET_SOLANA_RPC.`);
 }
 
+const RPC_TIMEOUT_MS = 30_000;
+/**
+ * web3.js puts no limit on a request, so a node that took the connection and
+ * never answered held the tool call open for good (until 1.14.50). The limit
+ * covers the body as well. A send that runs into it may be live: the error is
+ * neither the node's refusal nor a connection that was never made.
+ */
+const fetchInTime: typeof fetch = async (input, init) => {
+  try { return await fetch(input, { ...init, signal: AbortSignal.timeout(RPC_TIMEOUT_MS) }); } catch (e) {
+    if ((e as Error)?.name === 'TimeoutError') throw new Error(`the request to the Solana node timed out after ${RPC_TIMEOUT_MS / 1000} s`);
+    throw e;
+  }
+};
+
 function connection(chainId = 900): Connection {
-  return new Connection(resolveSolanaRpc(chainId), 'confirmed');
+  return new Connection(resolveSolanaRpc(chainId), { commitment: 'confirmed', fetch: fetchInTime });
 }
 
 /** Genesis hashes of the public clusters, so a chain id can be checked against what the RPC actually serves. */
@@ -299,12 +314,13 @@ export function solanaPaymentCapRefusal(mint: string, raw: string, decimals: num
 /**
  * Refuses an x402 recipient the signer would refuse, on the reading the
  * signer makes: one that exists and is no wallet (a token account, a mint, a
- * program). quote_x402 asks, with nothing signed (1.14.49).
+ * program). quote_x402 asks, with nothing signed (1.14.49). `mint` is ''
+ * for SOL.
  */
-export async function assertSolanaPayee(to: string, chainId: number): Promise<void> {
+export async function assertSolanaPayee(to: string, chainId: number, mint = ''): Promise<void> {
   const conn = connection(chainId);
   await assertCluster(conn, chainId);
-  await assertRecipientIsWallet(conn, publicKey(to));
+  await assertRecipientIsWallet(conn, publicKey(to), mint ? publicKey(mint) : undefined);
 }
 
 const CONFIRM_TIMEOUT_MS = 90_000;
@@ -645,7 +661,7 @@ export async function localSplTransfer(
   const payer = getSolanaKeypair();
   const mint = publicKey(mintStr);
   const recipient = publicKey(to);
-  await assertRecipientIsWallet(conn, recipient);
+  await assertRecipientIsWallet(conn, recipient, mint);
   const { tokenProgram, destAta, rent } = await destinationAccount(conn, mint, recipient);
   // The policy read this account before it reserved the spend, and this is a
   // second reading, several RPC round trips later. An account that was there
@@ -751,10 +767,18 @@ const TOKEN_2022_TYPE_MINT = 1;
  * let an 82-byte mint through as a "wallet" (2026-10-02 report): everything
  * the token programs own is a mint, a token account or a multisig, and none
  * of those is a wallet.
+ *
+ * For a token send (`mint`) an address with nothing on chain is a fresh wallet
+ * only when a key can stand behind it. One that is off the curve is a token
+ * account still to be created, or a program's address; a program's vault that
+ * already has an account for the token passes (1.14.50).
  */
-async function assertRecipientIsWallet(conn: Connection, recipient: PublicKey): Promise<void> {
+async function assertRecipientIsWallet(conn: Connection, recipient: PublicKey, mint?: PublicKey): Promise<void> {
   const info = await conn.getAccountInfo(recipient);
-  if (!info) return; // never seen on chain: an ordinary fresh wallet
+  if (!info) {
+    if (!mint || PublicKey.isOnCurve(recipient.toBytes()) || await ownsTokenAccount(conn, recipient, mint)) return; // never seen on chain: an ordinary fresh wallet
+    throw new Error(`Refusing to send tokens to ${recipient.toBase58()}: no account exists there and it is not the address of a wallet key, so it looks like a token account or a program address. Pass the recipient's wallet address; the token account is worked out from it. A program's vault that has never been used can receive tokens once it holds some SOL. Nothing was signed.`);
+  }
   if (info.executable) throw new Error(`Refusing to send to ${recipient.toBase58()}: it is a program, not a wallet.`);
   if (info.owner.equals(TOKEN_PROGRAM) || info.owner.equals(TOKEN_2022_PROGRAM)) {
     const isMint = info.data.length === MINT_SIZE
@@ -775,6 +799,17 @@ async function assertRecipientIsWallet(conn: Connection, recipient: PublicKey): 
   // authority can withdraw what lands there.
   if (!info.owner.equals(SystemProgram.programId)) {
     throw new Error(`Refusing to send to ${recipient.toBase58()}: it is owned by program ${info.owner.toBase58()}, not a wallet. Pass a wallet address.`);
+  }
+}
+
+/** Has this owner an account for the mint? Some nodes do not serve the lookup by owner; there its associated account is read. */
+async function ownsTokenAccount(conn: Connection, owner: PublicKey, mint: PublicKey): Promise<boolean> {
+  try {
+    return (await conn.getTokenAccountsByOwner(owner, { mint })).value.length > 0;
+  } catch {
+    const tokenProgram = await tokenProgramFor(conn, mint);
+    const info = await conn.getAccountInfo(associatedTokenAddress(owner, mint, tokenProgram));
+    return info !== null && info.owner.equals(tokenProgram);
   }
 }
 

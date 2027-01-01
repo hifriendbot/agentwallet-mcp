@@ -389,9 +389,9 @@ console.log('\nW. A new price is scaled with the decimals the paywall holds\n');
   });
   const none = await run('paywall-none', null, [price(29, 18), price(29)], { mode: 'hosted' });
   await check('a record with no decimals takes the figure of a token it names', () => { assert.match(none.out[0], /refusing to scale/, none.out[0].slice(0, 300)); assert.deepEqual(amounts(29), ['50000']); });
-  await check('create_paywall refuses decimals that disagree with a token it knows', () => {
-    for (const i of [2, 5]) assert.match(made.out[i], /refusing to scale the price/, made.out[i].slice(0, 300));
-    for (const i of [3, 4, 6]) assert.equal(json(made.out[i])?.price, '0.05 USDC', made.out[i].slice(0, 300));
+  await check('create_paywall refuses decimals that disagree with a token it knows, or with what the contract answers (1.14.50)', () => {
+    for (const i of [2, 5, 6]) assert.match(made.out[i], /refusing to scale the price/, made.out[i].slice(0, 300));
+    for (const i of [3, 4]) assert.equal(json(made.out[i])?.price, '0.05 USDC', made.out[i].slice(0, 300));
   });
 }
 

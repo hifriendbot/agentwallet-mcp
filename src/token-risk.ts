@@ -6,6 +6,7 @@
  * decides. Requested in agentwallet-mcp issue #13.
  */
 import { safeFetch } from './ssrf-guard.js';
+import { printableLine } from './text.js';
 
 export type RiskLevel = 'low' | 'medium' | 'high' | 'unknown';
 
@@ -19,6 +20,7 @@ export interface TokenRisk {
   top_holder_percent?: number;
   buy_tax?: number;
   sell_tax?: number;
+  transfer_tax?: number;
 }
 
 const GOPLUS_CHAINS = new Set([1, 56, 137, 8453, 42161, 10, 43114, 324, 59144, 534352, 25, 250, 100, 1101, 5000, 81457, 204]);
@@ -74,6 +76,14 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   const buy = num(r.buy_tax), sell = num(r.sell_tax);
   if (buy !== null && buy > 0.1) { flags.push('buy_tax_high'); score += 30; }
   if (sell !== null && sell > 0.1) { flags.push('sell_tax_high'); score += 40; }
+  // Read since 1.14.50: a tax on moving the token to another address, a
+  // contract that burns its callers' gas for its own ends, and a risk GoPlus
+  // describes in words. The words come from outside, so they are bounded.
+  const moved = num(r.transfer_tax);
+  add(moved !== null && moved > 0.1, 'transfer_tax_high', 40, 'A plain transfer of this token is taxed above 10%.');
+  add(flag(r.gas_abuse), 'gas_abuse', 25, 'GoPlus says the contract abuses the gas of the accounts that call it.');
+  const other = typeof r.other_potential_risks === 'string' ? printableLine(r.other_potential_risks).trim().slice(0, 300) : '';
+  add(!/^(0|none|n\/?a|null)?$/i.test(other), 'other_risks', 25, `GoPlus names another risk, in its words: "${other}"`);
   const holders = num(r.holder_count);
   if (holders !== null && holders < 50) { flags.push('few_holders'); score += 25; }
   let top = 0;
@@ -117,7 +127,7 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   // not say what this one does, and stay under the trust list.
   if (flag(r.trust_list)) {
     notes.push('On GoPlus trust list (well-known token).');
-    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all', 'cannot_buy', 'buy_tax_high', 'sell_tax_high'];
+    const contradictsTrust = ['honeypot', 'fake_token', 'airdrop_scam', 'cannot_sell_all', 'cannot_buy', 'buy_tax_high', 'sell_tax_high', 'transfer_tax_high'];
     if (!flags.some(f => contradictsTrust.includes(f))) score = Math.min(score, 5);
   }
   score = Math.min(100, score);
@@ -127,7 +137,24 @@ export function assessGoPlus(r: Record<string, unknown>): TokenRisk {
   if (top) out.top_holder_percent = Math.round(top * 10000) / 100;
   if (buy !== null) out.buy_tax = buy;
   if (sell !== null) out.sell_tax = sell;
+  if (moved !== null) out.transfer_tax = moved;
   return out;
+}
+
+/** The fields that say GoPlus has looked at the contract: its source, whether it can be sold, its taxes, its holders. */
+const CORE_FIELDS = ['is_open_source', 'is_honeypot', 'buy_tax', 'sell_tax', 'holder_count'];
+/**
+ * The verdict on a record, or null when it holds no security data. A new token
+ * can have a record with a name and nothing else, which raises no flag and read
+ * "low" with a score of 0 (until 1.14.50). One without a core field that does
+ * raise a flag keeps the flag, and reads no better than an unknown token.
+ */
+export function goPlusVerdict(rec: Record<string, unknown>): TokenRisk | null {
+  const verdict = assessGoPlus(rec);
+  if (CORE_FIELDS.some((k) => rec[k] !== undefined && rec[k] !== null && rec[k] !== '')) return verdict;
+  if (!verdict.flags.length) return null;
+  if (verdict.score >= 50) return verdict;
+  return { ...verdict, level: 'unknown', score: 50, flags: ['no_security_data', ...verdict.flags] };
 }
 
 /**
@@ -147,7 +174,8 @@ export async function assessTokenRisk(
       });
       const j = (await res.json()) as { code?: number; result?: Record<string, Record<string, unknown>> };
       const rec = j?.result?.[addr];
-      if (rec && Object.keys(rec).length > 0) return assessGoPlus(rec);
+      const verdict = rec && goPlusVerdict(rec);
+      if (verdict) return verdict;
     } catch { /* fall through to on-chain */ }
   }
   if (ethCall) {

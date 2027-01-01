@@ -30,15 +30,32 @@ const MULTISEND = '8d80ff0a';
 const MEMO = 'c3b2c4f8';
 const MEMO_PARAMS = [{ type: 'address' }, { type: 'bytes' }, { type: 'bytes32' }, { type: 'bytes' }] as const;
 
+/** Signed approvals of NFTs. Only the last names the owner and can take the grant away (its flag is the third word). */
+export const NFT_PERMIT_SELECTORS: ReadonlySet<string> = new Set([
+  '7ac2ff7b', // permit(address,uint256,uint256,uint8,bytes32,bytes32), as the Uniswap V3 position manager has it
+  '745a41bc', // permit(address,uint256,uint256,bytes), ERC-4494 with the signature as bytes (1.14.50)
+  '0f5730f1', // permit(address,uint256,uint256,uint256,bytes), the Uniswap V4 position manager (1.14.50)
+  '3aea60f0', // permitForAll(address,address,bool,uint256,uint256,bytes), the same contract: a signed operator grant (1.14.50)
+]);
 /** Permits: the calls that grant the signer's allowance whoever sends them. */
 export const SIGNED_GRANT_SELECTORS: ReadonlySet<string> = new Set([
   'd505accf', // EIP-2612 permit
   '9fd5a6cf', // EIP-2612 permit with the signature as bytes
   '8fcbaf0c', // DAI permit
-  '7ac2ff7b', // the signed approval of one NFT
+  ...NFT_PERMIT_SELECTORS,
   '2b67b570', // Permit2 permit
   '2a2d80d1', // Permit2 permit (batch)
   '002a3e3a', // permitBatch, the batch by the name a forwarding contract gives it
+]);
+
+/**
+ * Signed grants that make another account the manager of everything the signer
+ * holds at the contract called (1.14.50). The signer, the manager and the flag
+ * that grants or takes away are the first three words of each.
+ */
+export const MANAGER_GRANT_SELECTORS: ReadonlySet<string> = new Set([
+  'bb24d994', // Compound III allowBySig(address,address,bool,uint256,uint256,uint8,bytes32,bytes32)
+  '8069218f', // Morpho setAuthorizationWithSig((address,address,bool,uint256,uint256),(uint8,bytes32,bytes32))
 ]);
 
 /**

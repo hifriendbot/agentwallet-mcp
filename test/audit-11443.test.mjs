@@ -214,7 +214,7 @@ console.log('\nN. The native cap and the coin of a chain moved through its token
     call(COIN, multicall(transfer(4n * MILLI)), CELO, String(6n * MILLI)),
     call(COIN, transfer(10n * MILLI)),
     call(COIN, transfer(11n * MILLI)),
-  ], { env });
+  ], { env: { ...env, AGENTWALLET_TOKEN_DECIMALS: `${CELO}:${TOKEN}=18` } }); // the other token is one the operator pinned (1.14.50)
   await check('a multicall whose transfers are each inside the cap and together above it is refused', () => { overCap(r.out[0]); overCap(r.out[1]); });
   await check('control: a multicall that reaches the cap exactly goes out', () => went(r.out[2]));
   await check('signed calls inside an aggregator call are added up the same way', () => { overCap(r.out[3]); overCap(r.out[4]); overCap(r.out[5]); });
@@ -262,7 +262,7 @@ console.log('\nN. The native cap and the coin of a chain moved through its token
   r = await run('coinforward', null, [
     call(FORWARDER, authorization(20n * MILLI)), call(FORWARDER, permit(20n * MILLI)), call(FORWARDER, authorization(20n * MILLI, '0xef55bec6')),
     call(FORWARDER, authorization(10n * MILLI)), call(TOKEN, authorization(20n * MILLI)), call(COIN, authorization(20n * MILLI, '0xef55bec6')),
-  ], { env });
+  ], { env: { ...env, AGENTWALLET_TOKEN_DECIMALS: `${CELO}:${TOKEN}=18` } });
   await check('a signed transfer or permit sent to a contract that is not a token is read as the coin', () => { overCap(r.out[0]); overCap(r.out[1]); overCap(r.out[2]); went(r.out[3]); });
   await check('control: at another token it is not, and a payment the wallet collects at the coin passes', () => { went(r.out[4]); went(r.out[5]); });
 
@@ -282,16 +282,16 @@ console.log('\nN. The native cap and the coin of a chain moved through its token
     call(PERMIT2, enc('permit(address,((address,uint160,uint48,uint48),address,uint256),bytes)', OTHER, [[COIN, big, 1, 0], SPENDER, 1n], Z)),
     aggregate3([COIN, authorization(big).replace(word(OWN), word(OTHER))]),
     call(FINE, permit(big)), call(BUSY, permit(big)), call(COIN, transfer(big)),
-  ], { env });
+  ], { env: { ...env, AGENTWALLET_TOKEN_DECIMALS: `${CELO}:${FINE}=24` } });
   await check('transferWithComment and burn of the coin are held to the cap, alone and in a multicall', () => { overCap(r.out[0]); overCap(r.out[1]); overCap(r.out[2]); went(r.out[3]); });
   await check('control: what another account signed or allowed is not counted', () => { for (const i of [4, 5, 6, 7]) went(r.out[i]); });
-  await check('control: a permit of a token with more than 18 decimals is left alone', () => went(r.out[8]));
-  await check('a node that gives no answer is named as the reason', () => refused(r.out[9], /could not be reached/));
+  await check('control: a permit of a pinned token with more than 18 decimals is left alone', () => went(r.out[8]));
+  await check('a permit at a contract the operator has not pinned is counted, whatever the node says of it (1.14.50)', () => refused(r.out[9], /is counted as one of the coin/));
   await check('the refusal says what the transaction takes through the token contract', () => refused(r.out[10], /through the coin's token contract/));
 
   probes = 0;
   r = await run('many', null, [aggregate3(...Array.from({ length: 300 }, () => [FORWARDER, authorization(1n)]))], { env });
-  await check('a contract is asked once for its decimals, however often a batch names it', () => { went(r.out[0]); assert.equal(probes, 1); });
+  await check('a contract is asked at most once for its decimals, however often a batch names it', () => { went(r.out[0]); assert.ok(probes <= 1, `${probes} questions`); });
 
   const batch = (name, to, value, data) => enc(`${name}(address[],uint256[],bytes[],uint64[])`, [to], value ? [value] : [], data ? [data] : [], []);
   const calls = [call(BATCH, batch('batchAll', GLMR, 0n, transfer(big)), MOONBEAM), call(BATCH, batch('batchSome', PAYEE, big, null), MOONBEAM), call(BATCH, batch('batchSomeUntilFailure', PAYEE, big, null), MOONBEAM)];

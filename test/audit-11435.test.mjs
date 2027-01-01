@@ -328,7 +328,7 @@ const unknownCall = (...words) => '0xdeadbeef' + words.map(addr).join('');
     ['a Uniswap V3 exactOutput whose path ends with another token', v3ExactOutput(v3Path(USDC, OTHER))],
     ['a V2 swap whose path starts with another token', v2Swap([OTHER, USDC])],
     ['a Balancer batchSwap that lists another asset', balancerBatch([OTHER, USDC])],
-    ['a Compound withdrawTo of another asset inside a multicall', multicall(cometWithdrawTo(OTHER))],
+    ['an Aave supply of another reserve inside a multicall', multicall(aaveSupply(OTHER))],   // a Compound withdrawTo is not wrapped at all since 1.14.50
   ];
   const r = await underPolicy('g-assets', onlyUsdc, refusedCalls.map(([, data]) => send(POOL, data)));
   const dump = (x, i) => JSON.stringify({ out: x.out[i]?.slice(0, 320), made: x.made.length, stderr: x.stderr.slice(-200) });

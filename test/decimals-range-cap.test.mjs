@@ -123,7 +123,6 @@ process.env[`AGENTWALLET_RPC_${CHAIN}`] = MOCK;
 mode = 'decimals77';
 process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS = '1';
 await allowed('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1 lets it through deliberately');
-delete process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS;
 {
   // transfer(0xdead, 2) on the 77-decimals token: 2 base units at 0 decimals is 2 > cap 1.
   const transfer = '0xa9059cbb' + '000000000000000000000000000000000000dEaD'.padStart(64, '0') + word(2).slice(2);
@@ -131,11 +130,12 @@ delete process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS;
     await localSend(CHAIN, nextTarget(), 0n, transfer);
     throw new Error('expected the priced path to block this');
   } catch (e) {
-    assert.match(e.message, /AGENTWALLET_MAX_TX_TOKEN/, `priced path: unexpected error "${e.message}"`);
+    assert.match(e.message, /evaluated at 0 decimals/, `priced path: unexpected error "${e.message}"`);
     passed++;
     console.log('  ok - a priced transfer on the 77-decimals token is evaluated at 0 decimals and blocked');
   }
 }
+delete process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS;
 
 server.close();
 console.log(`\ndecimals-range-cap: ${passed} passed`);

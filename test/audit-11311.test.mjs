@@ -93,9 +93,13 @@ try {
   const WETH = '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2';
   const transfer = (amountRaw) => '0xa9059cbb' + '0'.repeat(24) + DEAD.slice(2) + amountRaw.toString(16).padStart(64, '0');
   await refused('mainnet WETH is priced at 18 decimals whatever the node says', () => localSend(1, WETH, 0n, transfer(100000n * 10n ** 18n)), /exceeds.*AGENTWALLET_MAX_TX_TOKEN|evaluated at 18 decimals/);
-  // The node says 36 for an unknown token: that answer is no longer trusted, so the cap falls back to 0 decimals
-  // (6 raw units = 6 tokens > cap); trusting 36 would have read 6 raw units as 6e-36 tokens and allowed it.
-  await refused('a non-registry token whose node-reported decimals exceed 18 is priced at 0 decimals, not the node\'s figure', () => localSend(1, '0x2222222222222222222222222222222222222222', 0n, transfer(6n)), /evaluated at 0 decimals/);
+  // The node says 36 for an unknown token: that answer is not trusted, so the transfer is refused (1.14.50), and where
+  // the operator lets such calls through the cap falls back to 0 decimals (6 raw units = 6 tokens > cap); trusting 36
+  // would have read 6 raw units as 6e-36 tokens and allowed it.
+  await refused('a transfer of a non-registry token whose node-reported decimals exceed 18 is refused', () => localSend(1, '0x2222222222222222222222222222222222222222', 0n, transfer(6n)), /above 18.*AGENTWALLET_TOKEN_DECIMALS/);
+  process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS = '1';
+  await refused('with unknown token calls allowed it is priced at 0 decimals, not the node\'s figure', () => localSend(1, '0x2222222222222222222222222222222222222222', 0n, transfer(6n)), /evaluated at 0 decimals/);
+  delete process.env.AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS;
   delete process.env.AGENTWALLET_MAX_TX_TOKEN;
 
   process.env.AGENTWALLET_RPC_8453 = 'http://rpc.example.test/v1';

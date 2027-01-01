@@ -7,7 +7,7 @@
  * bounded and marked untrusted; prices are re-derived from the registry
  * (never the seller's decimals), and nothing here pays.
  */
-import { safeFetch } from './ssrf-guard.js';
+import { safeFetch, stripUrlUserinfo } from './ssrf-guard.js';
 import { lookupTrustedDecimals, assetLabel, resolveNetworkChainId } from './x402-payment.js';
 import { printableLine } from './text.js';
 
@@ -24,7 +24,7 @@ export interface BazaarItem {
   serviceName?: string;
   tags?: unknown;
   lastUpdated?: string;
-  accepts?: Array<{ scheme?: string; network?: string; amount?: string; maxAmountRequired?: string; asset?: string; payTo?: string }>;
+  accepts?: Array<{ scheme?: string; network?: string; amount?: string; maxAmountRequired?: string; asset?: string; payTo?: string; extra?: { token?: string } }>;
   extensions?: { bazaar?: { info?: { input?: { method?: string; type?: string; bodyType?: string; discoverable?: boolean }; output?: { type?: string } } } };
 }
 
@@ -39,7 +39,31 @@ export interface DiscoveredResource {
 }
 
 // A listing is written by whoever registered it: every text field is one printable line (1.14.30).
-const cut = (v: unknown, n: number): string | null => v === undefined || v === null ? null : printableLine(String(v)).slice(0, n);
+// The user name and password of a URL in one are taken out: "https://shop.example@other.example" reads as one host and names another (1.14.50).
+// A URL parser reads "https:", "https:/" and "https:\\" as "https://", and takes quotes and angle brackets before the "@" as part of the name, so
+// those spellings are taken out too. Each run of text is read once, whatever its length.
+const withoutUserinfo = (text: string): string => stripUrlUserinfo(text.replace(/\b(https?|wss?|ftp):[\\/]*([^\s\\/?#]*)/gi, (all: string, scheme: string, run: string) => {
+  const at = run.lastIndexOf('@');
+  return at < 0 ? all : `${scheme}://\u2026@${run.slice(at + 1)}`;
+}));
+const line = (v: unknown, n: number): string => withoutUserinfo(printableLine(String(v))).slice(0, n);
+const cut = (v: unknown, n: number): string | null => v === undefined || v === null ? null : line(v, n);
+
+/** Does the URL carry a user name or a password? The parser pay_x402 uses decides, which finds them behind spellings a pattern misses. */
+function hasUserinfo(url: string): boolean {
+  try { const u = new URL(url); return u.username !== '' || u.password !== ''; } catch { return withoutUserinfo(url) !== url; }
+}
+
+/** The label of the asset a listing names. Only an address or a mint, in the form its chain uses, is one: any other text there is the seller's own word, and "USDC" would read as the real contract's symbol (1.14.50). */
+function listedAssetLabel(chainId: number | null, asset: string): string {
+  if (!asset) return 'native';
+  if (/^0X/.test(asset)) asset = '0x' + asset.slice(2);
+  const evm = /^0x[0-9a-fA-F]{40}$/.test(asset);
+  const mint = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(asset);
+  const solana = chainId !== null && chainId >= 900 && chainId <= 902;
+  if (!(chainId === null ? evm || mint : solana ? mint : evm)) return 'unrecognized asset';
+  return chainId === null ? asset : assetLabel(chainId, asset);
+}
 
 /** A raw item to the bounded shape the agent sees. */
 export function summarize(it: BazaarItem): DiscoveredResource | null {
@@ -47,22 +71,24 @@ export function summarize(it: BazaarItem): DiscoveredResource | null {
   if (printableLine(it.resource) !== it.resource) return null; // a URL holds no control character; such a listing is dropped
   // So is one whose URL is longer than is shown. It used to be cut at that length, and a cut URL names another resource than the one listed (until 1.14.48).
   if (it.resource.length > MAX_RESOURCE_CHARS) return null;
+  // And one whose URL carries a user name or a password, which quote_x402 and pay_x402 refuse to contact (1.14.50).
+  if (hasUserinfo(it.resource)) return null;
   const prices = (Array.isArray(it.accepts) ? it.accepts : []).slice(0, 6).map(a => {
-    const network = printableLine(String(a?.network ?? '')).slice(0, 60);
+    const network = line(a?.network ?? '', 60);
     const chainId = resolveNetworkChainId(network);
-    const asset = printableLine(String(a?.asset ?? '')).slice(0, 80);
+    const asset = line(a?.asset || a?.extra?.token || '', 80); // the token where pay_x402 reads it; with neither, the chain's own coin
     const raw = String(a?.amount ?? a?.maxAmountRequired ?? '');
     let amount: string | null = null;
     if (chainId !== null && /^\d{1,40}$/.test(raw)) {
       const d = asset ? lookupTrustedDecimals(chainId, asset) : (chainId >= 900 && chainId <= 902 ? 9 : 18);
       if (d !== null) amount = formatRaw(raw, d);
     }
-    return { amount, asset: chainId !== null && asset ? assetLabel(chainId, asset) : (asset || 'native'), network, chain_id: chainId, scheme: printableLine(String(a?.scheme ?? '')).slice(0, 20) };
+    return { amount, asset: listedAssetLabel(chainId, asset), network, chain_id: chainId, scheme: line(a?.scheme ?? '', 20) };
   });
-  const tags = Array.isArray(it.tags) ? it.tags.slice(0, 10).map(t => printableLine(String(t)).slice(0, 40)) : [];
+  const tags = Array.isArray(it.tags) ? it.tags.slice(0, 10).map(t => line(t, 40)) : [];
   return {
     resource: it.resource,
-    method: printableLine(String(it.extensions?.bazaar?.info?.input?.method ?? 'GET')).toUpperCase().slice(0, 10),
+    method: line(it.extensions?.bazaar?.info?.input?.method ?? 'GET', 10).toUpperCase(),
     service: cut(it.serviceName, 120),
     description: cut(it.description, 400),
     prices, tags, last_updated: cut(it.lastUpdated, 40),

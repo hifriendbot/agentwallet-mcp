@@ -13,8 +13,8 @@
  * the format; a plain keyfile still works unchanged.
  */
 import { randomBytes, scryptSync, createCipheriv, createDecipheriv, timingSafeEqual } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
 import { getSystemErrorMap } from 'node:util';
 
 export const KEYFILE_MARKER = 'agentwallet-keyfile';
@@ -103,10 +103,36 @@ export function secretFileError(setting: string, file: string, e: unknown, inste
     (isAbsolute(file) ? 'The path is taken exactly as written.' : `It is not a full path, so it was looked for from the folder this program was started in, ${process.cwd()}.`) + ' "~" and variables in it are not expanded.';
 }
 
-/** Is this whole value a key in one of the forms the key settings take (64 hex characters; a Solana key as base58, base64 or an array of numbers)? Hardly any path looks like that, and one that does can be written with ./ in front (1.14.49). */
+// What a copy leaves around a key: quotes, brackets and the punctuation of the
+// line it stood on. No dot is taken from the front, so ./ still marks a path.
+const AROUND_START = /^[\s"'`\u201c\u201d\u2018\u2019<(]*(?:(?:export\s+)?[A-Z][A-Z0-9_]*=(?![=\s]|$))?["'`\u201c\u201d\u2018\u2019<(]*/;
+const AROUND_END = /(?:\\n|[\s"'`\u201c\u201d\u2018\u2019>),;.\\])+$/;
+
+/**
+ * Is this whole value a secret rather than a path: a key in one of the forms
+ * the key settings take (64 hex characters; a Solana key as base58, base64 or
+ * an array of numbers), or a recovery phrase? Hardly any path looks like that,
+ * and a relative one that does can be written with ./ in front (1.14.49).
+ *
+ * The Solana key setting reads base64 with or without its padding, with - and
+ * _ for + and /, over several lines, and with other characters around it. So a
+ * key is recognized here with what a copy leaves around it (see above, and the
+ * name of the setting), with invisible characters in it and broken over lines.
+ *
+ * Base64 may begin with a slash, as a full path does. What tells them apart is
+ * the folder: without padding, a value in a folder that exists is a path. The
+ * root does not count, and neither does a value that begins with two slashes,
+ * which Windows would look for on the network (1.14.50).
+ */
 export function looksLikeKey(value: string): boolean {
-  const t = value.trim().replace(/^(["'])(.*)\1$/s, '$2').trim(); // quotes kept in the value are a common slip
-  return /^(0x)?[0-9a-f]{64}$/i.test(t) || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(t) || /^([A-Za-z0-9+/]{86}==|(?!\/)[A-Za-z0-9+/]{86}|[A-Za-z0-9+/]{128})$/.test(t) || /^\[\s*\d{1,3}(\s*,\s*\d{1,3}){31,}\s*\]$/.test(t);
+  const t = value.replace(/[\u200b-\u200d\u2060\ufeff]/g, '').replace(AROUND_START, '').replace(AROUND_END, '');
+  if (/^\[\s*\d{1,3}(\s*,\s*\d{1,3}){31,}\s*\]$/.test(t)) return true;
+  if (/^[a-z]{3,8}(\s+[a-z]{3,8})+$/.test(t) && [12, 15, 18, 21, 24].includes(t.split(/\s+/).length)) return true;
+  const k = t.replace(/\\(?=\r?\n)|\s+/g, '');
+  if (/^(0x)?([0-9a-f]{64}|[0-9a-f]{128})$/i.test(k) || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(k)) return true;
+  if (/^([\w+/-]{86}|[\w+/-]{128})=+$/.test(k) || /^([\w-]{86}|[\w-]{128})$/.test(k)) return true;
+  if (!/^([A-Za-z0-9+/]{86}|[A-Za-z0-9+/]{128})$/.test(k)) return false;
+  return !(/^\/[^/]/.test(t) && dirname(t) !== '/' && existsSync(dirname(t)));
 }
 
 const warnedPaths = new Set<string>();

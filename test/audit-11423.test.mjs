@@ -538,7 +538,9 @@ try {
     const wrong = [];
     for (const [name, grant] of [['permit', permit(WALLET, CAP)], ['approveAndCall(address,uint256,bytes)', approveAndCall3(CAP)], ['approveAndCall(address,uint256)', approveAndCall2(CAP)]]) {
       const token = nextToken();
+      if (name === 'permit') process.env.AGENTWALLET_TOKEN_DECIMALS = `${CHAIN}:${token}=6`; // a permit is priced at a token whose decimals are pinned (1.14.50)
       const granted = await send(token, grant);
+      delete process.env.AGENTWALLET_TOKEN_DECIMALS;
       if (!granted.sent) wrong.push(`${name}: the grant itself was refused: ${granted.message.slice(0, 160)}`);
       const next = await send(token, inc(1n));
       if (next.sent || !/standing allowance of 1000001 /.test(next.message)) wrong.push(`${name}: an increase behind it ${next.sent ? 'went out' : 'was refused for another reason: ' + next.message.slice(0, 160)}`);

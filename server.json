@@ -6,12 +6,12 @@
     "url": "https://github.com/hifriendbot/agentwallet-mcp",
     "source": "github"
   },
-  "version": "1.14.49",
+  "version": "1.14.50",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "agentwallet-mcp",
-      "version": "1.14.49",
+      "version": "1.14.50",
       "transport": {
         "type": "stdio"
       },
@@ -84,28 +84,28 @@
           "description": "Local mode: one EVM RPC for every chain",
           "isRequired": false,
           "format": "string",
-          "isSecret": false
+          "isSecret": true
         },
         {
           "name": "AGENTWALLET_RPC_<chainId>",
           "description": "Local mode: EVM RPC per chain, e.g. AGENTWALLET_RPC_8453; eth_chainId is checked",
           "isRequired": false,
           "format": "string",
-          "isSecret": false
+          "isSecret": true
         },
         {
           "name": "AGENTWALLET_SOLANA_RPC",
           "description": "Local mode: one Solana RPC for every cluster",
           "isRequired": false,
           "format": "string",
-          "isSecret": false
+          "isSecret": true
         },
         {
           "name": "AGENTWALLET_SOLANA_RPC_<chainId>",
           "description": "Local mode: Solana RPC per cluster (900 mainnet, 901 devnet, 902 testnet); the genesis hash is checked",
           "isRequired": false,
           "format": "string",
-          "isSecret": false
+          "isSecret": true
         },
         {
           "name": "AGENTWALLET_CHAIN_ID",
@@ -193,7 +193,7 @@
         },
         {
           "name": "AGENTWALLET_PERMIT2_AUTO_APPROVE",
-          "description": "Hosted mode: 1 approves exactly an upto payment maximum to Permit2 for registry stablecoins",
+          "description": "1 approves to Permit2 what an upto payment and the earlier unsettled ones of this server need, for registry stablecoins",
           "isRequired": false,
           "format": "string",
           "isSecret": false
@@ -238,7 +238,7 @@
           "description": "https URL (or http on localhost) that receives every ledger line as it is written",
           "isRequired": false,
           "format": "string",
-          "isSecret": false
+          "isSecret": true
         },
         {
           "name": "AGENTWALLET_WEBHOOK_SECRET",

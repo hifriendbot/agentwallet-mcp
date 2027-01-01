@@ -16,7 +16,7 @@
  * configured refuses every spend until the operator looks at the file, and a
  * file that no longer holds what this process wrote is refused the same way.
  */
-import { appendFileSync, existsSync, readFileSync, openSync, closeSync, writeSync, unlinkSync, statSync, fstatSync, utimesSync, realpathSync, readSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, openSync, closeSync, fsyncSync, writeSync, unlinkSync, statSync, fstatSync, utimesSync, realpathSync, readSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { printableText, printableJson } from './text.js';
 import { warnIfReadableByOthers } from './keyfile.js';
@@ -67,7 +67,8 @@ export type Entry = SpendEntry | FollowEntry;
 export interface LastRetry { outcome: string; detail: string | null; at: string }
 
 const GENESIS = '0'.repeat(64);
-const MAX_LINE = 16 * 1024;
+/** The longest line written. The 256 above 16 KB are for what evaluate() allows for the fields not known yet when a spend is checked, so a line that fitted before 1.14.50 still fits. */
+const MAX_LINE = 16 * 1024 + 256;
 /** How long a spend waits for another process to finish its own check-and-append. */
 const LOCK_WAIT_MS = 10_000;
 /** A lock older than this was left by a process that died holding it. */
@@ -392,7 +393,16 @@ export class Ledger {
     const line = JSON.stringify(entry);
     if (line.length > MAX_LINE) throw new Error('ledger entry too large');
     if (this.path) {
-      appendFileSync(this.path, line + '\n', { mode: 0o600 });
+      const fd = openSync(this.path, 'a', 0o600);
+      try {
+        appendFileSync(fd, line + '\n');
+        // A spend is on the disk before anything is signed, so a power loss
+        // just after a payment does not give its budget back (1.14.50). The
+        // lines that follow a spend are not flushed: a lost one leaves the
+        // spend counted. Some file systems (network shares, some container
+        // mounts) refuse the flush, and the line then stands as written.
+        if (entry.kind === 'spend') { try { fsyncSync(fd); } catch { /* not supported here */ } }
+      } finally { closeSync(fd); }
       this.assertNextLine(line);
     }
     this.entries.push(entry);
@@ -467,14 +477,32 @@ export class Ledger {
     return out;
   }
 
-  /** Would this spend fit every limit, given what every process has written so far? The reason names the first limit it does not. */
-  check(input: ReserveInput, limits: Limits, nowMs = Date.now()): { ok: true } | { ok: false; reason: string } {
+  /** Would this spend fit every limit, given what every process has written so far? The reason names the first limit it does not. `earlier` holds spends to count as if they were written, and nothing is (1.14.50). */
+  check(input: ReserveInput, limits: Limits, nowMs = Date.now(), earlier: readonly ReserveInput[] = []): { ok: true } | { ok: false; reason: string } {
     this.sync();
-    return this.evaluate(input, limits, nowMs);
+    const written = this.entries;
+    const ts = new Date(nowMs).toISOString();
+    this.entries = [...written, ...earlier.map((e, i) => ({ seq: this.seq + 1 + i, ts, ...spendBody(e), prev: '', hash: '' }))];
+    try { return this.evaluate(input, limits, nowMs); } finally { this.entries = written; }
   }
 
   private evaluate(input: ReserveInput, limits: Limits, nowMs: number): { ok: true } | { ok: false; reason: string } {
     if (this.integrity) return { ok: false, reason: `The ledger at ${this.path} is not intact (${this.integrity}); every spend is refused until the operator has looked at it.` };
+    // A spend goes on one line, and one that does not fit cannot be recorded.
+    // Only the append used to say so, so a quote for a very long URL answered
+    // would_pay, and pay_x402 could ask a human before it failed (until
+    // 1.14.50). The line is measured with the longest value of each field that
+    // a quote or an early check does not know yet (the sequence number, the
+    // tool, the wallet, the method, the nonce), so all of them get the answer
+    // the reservation gets. The lines that follow a spend carry 300 characters
+    // of detail at most and always fit.
+    const length = JSON.stringify({
+      seq: Number.MAX_SAFE_INTEGER, ts: new Date().toISOString(), ...spendBody(input),
+      tool: input.tool.padEnd(32), wallet: input.wallet.padEnd(20), method: input.method.padEnd(8), proof: { nonce: '9'.repeat(88) }, prev: GENESIS, hash: GENESIS,
+    }).length;
+    if (length > MAX_LINE) {
+      return { ok: false, reason: `The ledger records a spend on one line of at most ${MAX_LINE} characters, and this one could take ${length}${input.resource ? ` (${input.resource.length} of them for the URL it pays)` : ''}, so it could not be recorded; refused. Nothing was signed.${input.resource ? ' A shorter URL is needed.' : ''}` };
+    }
     // On a few chains the coin also moves through a token contract (Celo is
     // one): a transfer there takes the native balance with a value of 0, so
     // it is a spend of the coin and native_budget counts it. Until 1.14.42 it
@@ -573,12 +601,7 @@ export class Ledger {
     return this.underLock(() => {
       const c = this.evaluate(input, limits, Date.now());
       if (!c.ok) throw new Error(c.reason);
-      const amount = human(rawToUnits(input.raw, input.decimals));
-      const e = this.append({
-        kind: 'spend', tool: input.tool, mode: input.mode, wallet: input.wallet, chain_id: input.chainId, asset: input.asset, asset_label: input.assetLabel,
-        amount, raw: input.raw, usd: input.usd, to: input.to, host: input.host, resource: input.resource, method: input.method, proof: input.proof ?? null,
-      });
-      return e.seq;
+      return this.append(spendBody(input)).seq;
     });
   }
 
@@ -647,14 +670,14 @@ export class Ledger {
     return out;
   }
 
-  /** CSV of every spend, oldest first. RFC 4180 quoting; a cell starting with = + - @ is prefixed so a spreadsheet cannot run it. */
+  /** CSV of every spend, oldest first. RFC 4180 quoting; a cell starting with = + - @, with or without white space in front, is prefixed so a spreadsheet cannot run it. */
   csv(since?: number, until?: number): string {
     const cols = ['seq', 'ts', 'tool', 'mode', 'wallet', 'chain_id', 'asset', 'asset_label', 'amount', 'usd', 'to', 'host', 'resource', 'method', 'proof', 'outcome', 'outcome_detail', 'outcome_at'];
     const rows = this.payments({ limit: Number.MAX_SAFE_INTEGER, since }).reverse().filter(r => until === undefined || Date.parse(String(r.ts)) <= until);
     const cell = (v: unknown) => {
       let s = v === null || v === undefined ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v);
       s = printableText(s); // a line written before 1.14.29 may hold an escape sequence an endpoint sent
-      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      if (/^\s*[=+\-@]|^[\t\r]/.test(s)) s = "'" + s;
       return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     };
     return [cols.join(','), ...rows.map(r => cols.map(c => cell(r[c])).join(','))].join('\r\n') + '\r\n';
@@ -664,6 +687,14 @@ export class Ledger {
   jsonl(since?: number, until?: number): string {
     return this.payments({ limit: Number.MAX_SAFE_INTEGER, since }).reverse().filter(r => until === undefined || Date.parse(String(r.ts)) <= until).map(r => JSON.stringify(r, printableJson)).join('\n') + '\n';
   }
+}
+
+/** What the line of a spend says, apart from its place in the chain. */
+function spendBody(input: ReserveInput) {
+  return {
+    kind: 'spend' as const, tool: input.tool, mode: input.mode, wallet: input.wallet, chain_id: input.chainId, asset: input.asset, asset_label: input.assetLabel,
+    amount: human(rawToUnits(input.raw, input.decimals)), raw: input.raw, usd: input.usd, to: input.to, host: input.host, resource: input.resource, method: input.method, proof: input.proof ?? null,
+  };
 }
 
 function refusal(w: { daily?: string; monthly?: string; total?: string } | undefined, spent: Spent, amount: bigint, what: string): string | null {

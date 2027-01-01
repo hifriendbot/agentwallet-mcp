@@ -36,8 +36,9 @@ ok('server.json declares no concrete name the code does not accept', () => {
 ok('no name is declared twice', () => {
   assert.equal(new Set(declared).size, declared.length);
 });
-ok('the secrets are marked isSecret and the paths are not', () => {
-  const secrets = /^AGENTWALLET_(PASS|PRIVATE_KEY|SOLANA_KEY|WEBHOOK_SECRET|KEYFILE_PASSPHRASE)$/;
+// The URL of a node or a webhook often carries a provider's key in its path or its query.
+ok('the secrets and the URLs that can hold one are marked isSecret, and the paths are not', () => {
+  const secrets = /^AGENTWALLET_(PASS|PRIVATE_KEY|SOLANA_KEY|WEBHOOK_SECRET|KEYFILE_PASSPHRASE|(SOLANA_)?RPC(_URL|_<chainId>)?|WEBHOOK_URL)$/;
   for (const e of vars) assert.equal(Boolean(e.isSecret), secrets.test(e.name), `${e.name} isSecret should be ${secrets.test(e.name)}`);
 });
 ok('server.json carries the package version and name', () => {

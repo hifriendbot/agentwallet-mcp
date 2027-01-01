@@ -40,7 +40,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { nonceManager } from 'viem/nonce';
 import { lookupTrustedDecimals, maxAuthWindowSeconds } from './x402-payment.js';
 import { wrappedNativeAddress, nativeCoinToken, NATIVE_COIN_TOKENS } from './wrapped-native.js';
-import { assertOwnBytes, isAggregate, aggregatedCalls, batchPrecompileCalls, isBatchPrecompile, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, MULTICALL3, mayActForCaller, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
+import { assertOwnBytes, isAggregate, aggregatedCalls, batchPrecompileCalls, isBatchPrecompile, AGGREGATE_MAX_CALLS, ERC3009_SELECTORS, ERC3009_RECEIVE_SELECTORS, NFT_PERMIT_SELECTORS, MULTICALL3, mayActForCaller, MANAGER_GRANT_SELECTORS, SIGNED_GRANT_SELECTORS, SIGNED_TRANSFER_SELECTORS } from './aggregate.js';
 import { scrubRpcSecrets } from './rpc-secrets.js';
 import { typedDataFor, type Eip3009Authorization } from './x402-eip3009.js';
 import { uptoTypedData, type UptoPermit2Authorization } from './x402-permit2.js';
@@ -70,7 +70,9 @@ function loadKeyMaterial(): string | null {
         if (mode & 0o077) console.error(`AgentWallet MCP: warning, AGENTWALLET_KEYFILE ${file} is readable by other users (mode ${mode.toString(8)}); chmod 600 it.`);
       }
       // An encrypted keyfile (see keyfile.ts) is opened with the configured passphrase; a plain one is used as is.
-      return openKeyfile(readFileSync(file, 'utf8').trim()).trim();
+      const key = openKeyfile(readFileSync(file, 'utf8').trim()).trim();
+      if (!key) throw new Error('the file is empty.'); // it read "not configured" until 1.14.50
+      return key;
     } catch (e) {
       keyLoadError = secretFileError('AGENTWALLET_KEYFILE', file, e, ', and a key belongs in AGENTWALLET_PRIVATE_KEY');
       return null;
@@ -322,6 +324,12 @@ async function assertCoinTokenWithinNativeCap(chainId: number, to: string, data:
   if (listed ? !capped : Boolean(DEFAULT_RPC[chainId]) || !(capped || budgeted)) return;
   const reading: CoinReading = { chainId, wallet: getLocalAddress().toLowerCase(), probes: new Map(), coins: new Map(), wrapped: 0, notes: new Set() };
   const taken = await coinTakenBy(reading, to, data);
+  if (taken > 0n && budgeted && reading.untold) {
+    throw new Error(
+      `Blocked by local guard: ${untoldCoin(reading.untold, chainId)}, and native_budget.${chainId} does not count what is spent through a contract. Nothing was signed. ` +
+      `Send it again once the wallet holds at least that much of the coin, or any of that token.`
+    );
+  }
   if (taken > 0n && budgeted) {
     throw new Error(
       `Blocked by local guard: the token contract this call uses appears to be the coin of chain ${chainId} itself, since its balanceOf equals the wallet's native balance, ` +
@@ -346,6 +354,10 @@ const executionFailed = (err: unknown): boolean => {
     /invalid ?opcode|InvalidFEOpcode|InvalidCode\(|DesignatedInvalid|invalid instruction|invalid ?jump|stack ?underflow|execution (unsuccessful|failed)|VM error occurs while running smart contract/i.test([e?.message, e?.details, e?.shortMessage].filter(Boolean).join(' '));
 };
 
+/** Why a contract is taken for the coin's when neither balance can tell (see coinAt). */
+const untoldCoin = (token: string, chainId: number): string =>
+  `the wallet holds nothing at ${token} and less of the coin of chain ${chainId} than one unit there, so whether that contract moves the coin itself cannot be told`;
+
 /**
  * The chain's coin, when `token` is a contract it moves through. On a chain
  * in NATIVE_COIN_TOKENS that is the entry. A chain the operator added may
@@ -354,9 +366,11 @@ const executionFailed = (err: unknown): boolean => {
  * its balance of the wallet, a transfer there takes the coin (1.14.44). The
  * native balance is read before and after, and either may match, so a block
  * in between does not hide the contract; a balance that keeps changing
- * refuses, and so does a node that cannot be asked. A contract with fewer
- * decimals than the coin shows 0 for less than its smallest unit, and is not
- * recognised then.
+ * refuses, and so does a node that cannot be asked. A wallet with no balance
+ * there and less of the coin than one unit of it (none at all, or the dust a
+ * contract with fewer decimals than the coin shows as 0) leaves the question
+ * open. An approval made then is good once the wallet is funded, so the
+ * contract is taken for the coin's (1.14.50).
  */
 async function coinAt(reading: CoinReading, token: string): Promise<{ decimals: number } | undefined> {
   const { chainId, wallet, coins, probes } = reading;
@@ -382,10 +396,17 @@ async function coinAt(reading: CoinReading, token: string): Promise<{ decimals: 
     for (let tries = 0; ; tries++) {
       const before = await native();
       const held = await ask(`0x70a08231${wallet.slice(2).padStart(64, '0')}`);
-      if (typeof held !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(held) || BigInt(held) === 0n) break;
+      if (typeof held !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(held)) break;
       const after = await native();
-      if (BigInt(held) === before / scale || BigInt(held) === after / scale) { coin = { decimals: probe }; break; }
-      if (before === after) break;
+      if (BigInt(held) === before / scale || BigInt(held) === after / scale) {
+        coin = { decimals: probe };
+        if (BigInt(held) === 0n) {
+          reading.untold = key;
+          reading.notes.add(`${untoldCoin(key, chainId)}, and what it takes is counted as the coin; send it again once the wallet holds at least that much of the coin, or any of that token`);
+        }
+        break;
+      }
+      if (before === after || BigInt(held) === 0n) break;
       if (tries === 3) throw new Error(`Blocked by local guard: the wallet's native balance on chain ${chainId} kept changing while ${token} was compared with it, so whether that contract moves the chain's own coin could not be told. Nothing was signed; retry.`);
     }
   }
@@ -410,7 +431,7 @@ function assertNoBatchPrecompile(chainId: number, to: string, data: string): voi
 }
 
 /** One reading of a transaction: the chain, the wallet, and what each contract said about its decimals and about being the coin, asked once. */
-interface CoinReading { chainId: number; wallet: string; probes: Map<string, DecimalsProbe>; coins: Map<string, { decimals: number } | undefined>; /** Calls read out of multicalls so far. */ wrapped: number; /** What a refusal says about how a call was counted (1.14.49). */ notes: Set<string> }
+interface CoinReading { chainId: number; wallet: string; probes: Map<string, DecimalsProbe>; coins: Map<string, { decimals: number } | undefined>; /** Calls read out of multicalls so far. */ wrapped: number; /** What a refusal says about how a call was counted (1.14.49). */ notes: Set<string>; /** A contract taken for the coin's because both balances are too small to tell (1.14.50). */ untold?: string }
 /** The most calls read out of the multicalls of one transaction. */
 const COIN_READ_MAX_CALLS = 2048;
 /* The transfers that name the account they take from: transferFrom, transferFromAndCall in both forms, operatorSend. */
@@ -439,7 +460,7 @@ const COIN_ONLY_LAYOUTS: Record<string, CoinLayout> = {
  * What a call takes of the chain's coin through its token contract, in wei.
  * A short amount word is refused, as the token cap refuses one, and so is a
  * Permit2 call that cannot be read. receiveWithAuthorization counts only
- * inside an aggregator (`relayed`) or at a contract that is not a token:
+ * inside an aggregator (`relayed`) or at a contract that is not a known token:
  * sent by the wallet to the token it pays the wallet. What another account
  * signed, or allowed Permit2 to take from it, does not count: it cannot move
  * this wallet's coin.
@@ -451,7 +472,7 @@ const COIN_ONLY_LAYOUTS: Record<string, CoinLayout> = {
  * the transaction brought, which is counted already.
  */
 async function coinTakenBy(reading: CoinReading, to: string, data: Hex, relayed = false, depth = 0): Promise<bigint> {
-  const { chainId, wallet, probes } = reading;
+  const { chainId, wallet } = reading;
   let taken = 0n;
   const signedCalls = signedCallsIn(to, data); // refuses a batch that cannot be read, whichever contract it is sent to
   if (mayActForCaller(to, data)) {
@@ -507,20 +528,18 @@ async function coinTakenBy(reading: CoinReading, to: string, data: Hex, relayed 
   if (tokenWord !== undefined && tokenWord.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (token word has ${tokenWord.length / 2} bytes, expected 32).`);
   let coin = layout.byNumber ? NATIVE_COIN_TOKENS[chainId] : await coinAt(reading, tokenWord === undefined ? to : '0x' + tokenWord.slice(24));
   if (coin && !relayed && ERC3009_RECEIVE_SELECTORS.has(selector)) return taken; // it pays the wallet
-  // A signed call acts on the token it reaches, and a contract that is not a
-  // token can pass it on to the coin's: there the amount is read as the coin.
-  if (!coin && signed && NATIVE_COIN_TOKENS[chainId]) {
-    const key = to.toLowerCase();
-    const probe = probes.get(key) ?? await probeTokenDecimals(chainId, to as Address);
-    probes.set(key, probe);
-    if (probe === 'unreachable') throw new Error(`Blocked by local guard: the RPC for chain ${chainId} could not be reached to tell whether ${to} is a token, so what the signed call sent there takes of the chain's coin cannot be compared with AGENTWALLET_MAX_TX_NATIVE. Nothing was signed; retry once the node answers.`);
-    if (probe === 'not-a-token') coin = NATIVE_COIN_TOKENS[chainId];
-  }
+  // A signed call acts on the token it reaches, and another contract can pass
+  // it on to the coin's. One that does can answer decimals() as a token does,
+  // so only a token of the registry or one the operator pinned is taken for
+  // the token meant (1.14.50); at any other the amount is read as the coin.
+  const mayPassOn = !coin && signed && lookupTrustedDecimals(chainId, to) === null;
+  if (mayPassOn) coin = NATIVE_COIN_TOKENS[chainId];
   if (!coin) return taken;
   const word = data.slice(10 + layout.amountIndex * 64, 10 + (layout.amountIndex + 1) * 64);
   if (word.length !== 64) throw new Error(`Blocked by local guard: calldata for ${layout.what} is truncated (amount word has ${word.length / 2} bytes, expected 32).`);
   const raw = BigInt('0x' + word);
   if (layout.byNumber) reading.notes.add('an Aave call that gives its token only by a number is counted as a call for the coin; for another token, use the long form of the call, which names it');
+  if (mayPassOn && raw > 0n) reading.notes.add('a permit or a signed transfer sent to a contract that is not a token this server knows is counted as one of the coin, since the contract could pass it on to the coin; the operator can pin the decimals of a real token in AGENTWALLET_TOKEN_DECIMALS');
   return taken + inWei(layout.amount ? layout.amount(raw) : raw, coin.decimals);
 }
 
@@ -579,9 +598,10 @@ function multicallList(to: string, data: string): readonly string[] {
  * What an aggregator call wraps that carries the wallet's own signature. An
  * aggregator makes its own calls, each to a target of its own, so what it
  * wraps can only pull what an approval allows, with one exception: a permit
- * or a signed transfer takes effect whoever relays it. A batch inside the
- * batch is read one level down and a deeper one is refused (1.14.42). Empty
- * for calldata that is not an aggregator call.
+ * or a signed transfer takes effect whoever relays it, and so does a signed
+ * grant of a manager (1.14.50). A batch inside the batch is read one level
+ * down and a deeper one is refused (1.14.42). Empty for calldata that is not
+ * an aggregator call.
  */
 function signedCallsIn(to: string, data: string, depth = 0): Array<{ to: string; data: string; of: number }> {
   let calls: Array<{ to: string; data: string }> | null = aggregatedCalls(data);
@@ -593,8 +613,15 @@ function signedCallsIn(to: string, data: string, depth = 0): Array<{ to: string;
   const count = calls.length;
   return calls.flatMap((c) => {
     const s = c.data.slice(2, 10).toLowerCase();
-    return SIGNED_GRANT_SELECTORS.has(s) || SIGNED_TRANSFER_SELECTORS.has(s) ? [{ ...c, of: count }] : signedCallsIn(c.to, c.data, depth + 1);
+    return SIGNED_GRANT_SELECTORS.has(s) || SIGNED_TRANSFER_SELECTORS.has(s) || grantsManagerOfWallet(s, c.data) ? [{ ...c, of: count }] : signedCallsIn(c.to, c.data, depth + 1);
   });
+}
+
+/** Does this call carry the wallet's own signature on a manager grant? One that takes the grant away, or that another account signed, gives nothing of the wallet's. */
+function grantsManagerOfWallet(selector: string, data: string): boolean {
+  if (!MANAGER_GRANT_SELECTORS.has(selector)) return false;
+  const flag = data.slice(10 + 2 * 64, 10 + 3 * 64);
+  return flag.length < 64 || (('0x' + data.slice(34, 74)).toLowerCase() === getLocalAddress().toLowerCase() && !/^0{64}$/.test(flag));
 }
 
 /* ── Read operations ─────────────────────────────────────────────── */
@@ -630,6 +657,7 @@ export async function localTokenBalance(chainId: number, token: Address) {
   const d = Number(decimalsRaw);
   const safe = Number.isInteger(d) && d >= 0 && d <= 36 ? d : null;
   return {
+    server_text_is_untrusted: true, // the symbol is the contract's own word (1.14.50)
     address, chain_id: chainId, token, symbol: printableLabel(String(symbol)).slice(0, 64), // the same 64-char display bound get_token_info applies (round 6)
     decimals: safe,
     balance_raw: raw.toString(),
@@ -784,7 +812,8 @@ const PERMIT2_SELECTORS = new Set(['87517c45', '2b67b570', '2a2d80d1', '002a3e3a
    and so read as "not a token" to the cap, which let setApprovalForAll to an
    attacker through uncapped (2026-10-04 round 2, verified on a live
    collection). Nothing prices an NFT, so these are refused outright. */
-const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '2eb2c2d6', '959b8c3f', '7ac2ff7b', // 7ac2ff7b: the signed approval of one NFT, permit(address,uint256,uint256,uint8,bytes32,bytes32) (1.14.38) // plus ERC-777 authorizeOperator: an unbounded delegation
+const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '2eb2c2d6', '959b8c3f', // plus ERC-777 authorizeOperator: an unbounded delegation
+  ...NFT_PERMIT_SELECTORS, // the signed approvals: one shape since 1.14.38, all of them since 1.14.50
   '558a7297', '426a8493', '095bcdb6', 'fe99049a']); // EIP-6909 setOperator, approve, transfer, transferFrom: a multi-token contract has no decimals() either (1.14.10)
 /* ERC-721 declares transferFrom(address,address,uint256) and
    approve(address,uint256) with the same selectors as ERC-20, and there the
@@ -795,12 +824,12 @@ const NFT_SELECTORS = new Set(['a22cb465', '42842e0e', 'b88d4fde', 'f242432a', '
    privately 2026-11-08, 1.14.14). On a target that declines decimals() these
    two shapes are NFT calls and refused the same way. Since 1.14.49 that holds
    too where decimals() gives no usable answer or could not be asked: without
-   one nothing tells a token id from an amount. */
-const ERC721_SHARED_SELECTORS = new Set(['23b872dd', '095ea7b3']);
-/* transfer(address,uint256) takes a token id at NFT contracts that predate
-   ERC-721 (CryptoKitties is one), so it is refused too at a contract that
-   declines decimals() (1.14.49). */
+   one nothing tells a token id from an amount. transfer(address,uint256) takes
+   a token id at NFT contracts that predate ERC-721 (CryptoKitties is one), so
+   it is refused too where decimals() is declined (1.14.49) and where it gives
+   no usable answer (1.14.50). */
 const ERC20_TRANSFER_SELECTOR = 'a9059cbb';
+const MAY_CARRY_TOKEN_ID = new Set(['23b872dd', '095ea7b3', ERC20_TRANSFER_SELECTOR]);
 /* Protocol calls that carry the wallet's own permit and give the cap nothing
    to compare: the two DAI-style selfPermitAllowed calls have no amount, and
    the V2 removeLiquidity...WithPermit calls and the short forms of the Aave L2
@@ -1152,12 +1181,15 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
         : `the target is ${isPermit2 ? 'Permit2' : 'a token contract'} and this calldata is not one AGENTWALLET_MAX_TX_TOKEN can price`;
       throw new Error(
         `Blocked by local guard: calldata selector 0x${selector} refused rather than let through uncapped: ${why}. ` +
-        `Use transfer, transferFrom, approve, increaseAllowance, EIP-2612 permit, Permit2 approve, ` +
+        `Use transfer, transferFrom, approve, increaseAllowance, an EIP-2612 permit at a registry or pinned token, Permit2 approve, ` +
         `or deposit/withdraw on the chain's wrapped-native contract, ` +
         `or ask the operator, who alone can set AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1.`
       );
     }
-    if (NFT_SELECTORS.has(selector)) {
+    // A permitForAll that takes the grant away, or that another account signed, gives away nothing of this wallet's.
+    const givesNothing = selector === '3aea60f0' && hex.length >= 8 + 3 * 64
+      && (/^0{64}$/.test(hex.slice(8 + 2 * 64, 8 + 3 * 64)) || ('0x' + hex.slice(8 + 24, 8 + 64)).toLowerCase() !== getLocalAddress().toLowerCase());
+    if (NFT_SELECTORS.has(selector) && !givesNothing) {
       throw new Error(
         `Blocked by local guard: calldata selector 0x${selector} is an NFT approval or transfer (ERC-721/1155, or an EIP-6909 multi-token call) aimed at ${to}; AGENTWALLET_MAX_TX_TOKEN cannot price it, ` +
         `so it is refused rather than let through uncapped. Only the operator can allow it (AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1).`
@@ -1216,26 +1248,44 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
     token = ('0x' + tw.slice(24)) as Address;
   }
 
+  // A permit acts on the token it was signed for, whoever sends it, and the
+  // calldata does not name that token. A contract that passes it on can answer
+  // decimals() as it likes: at 18, a cap of 1 let 10^18 base units of a token
+  // of 6 through, two such contracts split what one batch may give, and the
+  // allowance was held under the wrong address. So a permit of this wallet's
+  // is priced only at a token of the registry or one the operator pinned
+  // (1.14.50). One of 0 gives nothing away whichever token it reaches, and one
+  // that another account signed gives away nothing of this wallet's.
+  const isPermit = selector === 'd505accf' || selector === '9fd5a6cf';
+  const signedByAnother = isPermit && wordAt(0).slice(24).toLowerCase() !== getLocalAddress().slice(2).toLowerCase();
+  if (isPermit && !signedByAnother && amount > 0n && lookupTrustedDecimals(chainId, to) === null && !envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false)) {
+    throw new Error(
+      `Blocked by local guard: EIP-2612 permit (0x${selector}) of this wallet aimed at ${to}, a contract this server does not know as a token, which could pass it on to the token it was signed for; ` +
+      `AGENTWALLET_MAX_TX_TOKEN cannot price it, so it is refused. Send approve to the token itself instead. ` +
+      `Only the operator can allow it: a pin of a real token in AGENTWALLET_TOKEN_DECIMALS, or AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1.`
+    );
+  }
+
   // Every wrapped native in the table is a WETH9 clone with 18 decimals, the
   // same figure wrap_eth and unwrap_eth encode with; no RPC needed to price it.
   let decimals = 18;
   if (!layout.wrappedNativeOnly) {
     const probe = await probeOnce(token);
-    const mayBeTokenId = ERC721_SHARED_SELECTORS.has(selector) ? typeof probe !== 'number' : selector === ERC20_TRANSFER_SELECTOR && probe === 'not-a-token';
-    if (mayBeTokenId && !envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false)) {
+    if (MAY_CARRY_TOKEN_ID.has(selector) && typeof probe !== 'number' && !envSwitch('AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS', false)) {
       const aimed = `Blocked by local guard: calldata selector 0x${selector} (${layout.what}) is aimed at ${token}, `;
+      const usedBy = selector === ERC20_TRANSFER_SELECTOR ? 'NFT contracts that predate ERC-721 move an NFT with this selector' : 'ERC-721 uses this selector for an NFT approval or transfer';
       if (probe !== 'not-a-token') {
         throw new Error(
           aimed + (probe === 'unreachable'
             ? `and the RPC for chain ${chainId} gave no usable reply when asked for its decimals(). `
             : `whose decimals() answer is not one the cap can use (it is above 18, or not a single 32-byte word). `) +
-          `ERC-721 uses this selector for an NFT approval or transfer, where the amount word is a token id, so AGENTWALLET_MAX_TX_TOKEN cannot tell what the call is worth; refused. ` +
+          `${usedBy}, where the amount word is a token id, so AGENTWALLET_MAX_TX_TOKEN cannot price it; refused. ` +
           `${probe === 'unreachable' ? 'Retry if the node was unavailable. ' : ''}The operator can pin the decimals of a real token in AGENTWALLET_TOKEN_DECIMALS, or let an NFT call through with AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1.`
         );
       }
       throw new Error(
         aimed + `which declines decimals(), so nothing shows that it is an ERC-20 token: ` +
-        `${selector === ERC20_TRANSFER_SELECTOR ? 'NFT contracts that predate ERC-721 use this selector to transfer an NFT' : 'ERC-721 uses this selector for an NFT approval or transfer'} and the amount word is a token id, which AGENTWALLET_MAX_TX_TOKEN cannot price; ` +
+        `${usedBy} and the amount word is a token id, which AGENTWALLET_MAX_TX_TOKEN cannot price; ` +
         `refused rather than compared with the cap as if it were an amount. Only the operator can allow it: by pinning the decimals of a real token in AGENTWALLET_TOKEN_DECIMALS, or with AGENTWALLET_ALLOW_UNKNOWN_TOKEN_CALLS=1, which lets a token id up to the cap figure through.`
       );
     }
@@ -1259,8 +1309,7 @@ async function assertWithinTokenCap(chainId: number, to: Address, data: Hex, val
   }
   // Inside a batch the transfers, withdrawals, approvals and permits of one
   // token count together (see the note above the batch loop). A permit that
-  // another account signed gives away nothing of this wallet's.
-  const signedByAnother = (selector === 'd505accf' || selector === '9fd5a6cf') && wordAt(0).slice(24).toLowerCase() !== getLocalAddress().slice(2).toLowerCase();
+  // another account signed is left out.
   if (batchTotals && !signedByAnother) {
     const tokenKey = token.toLowerCase();
     const moved = (batchTotals.get(tokenKey) ?? 0n) + amount;
@@ -1689,6 +1738,17 @@ async function localSendGuarded(
   if (fees?.maxFeePerGas) {
     maxFeePerGas = parseUint(fees.maxFeePerGas, 'max_fee');
     maxPriorityFeePerGas = fees.maxPriorityFeePerGas ? parseUint(fees.maxPriorityFeePerGas, 'priority_fee') : maxFeePerGas;
+    // No block takes a transaction whose whole fee is under its base fee, and
+    // once sent every later one waits behind its nonce (1.14.50). Where the
+    // node gives no base fee the caller's figure stands; a block that cannot be
+    // read is left to the preparation below, which needs it.
+    const baseFee = (await pub.getBlock().catch(() => null))?.baseFeePerGas;
+    if (typeof baseFee === 'bigint' && maxFeePerGas < baseFee) {
+      throw new Error(
+        `Blocked by local guard: max_fee is ${maxFeePerGas} wei per gas, below the base fee of ${baseFee} wei in the latest block of chain ${chainId}, so the transaction would not be mined and later sends would wait behind it. ` +
+        `Nothing was signed. Give a max_fee above the base fee, or leave it out to have it estimated.`
+      );
+    }
   } else {
     try {
       const est = await pub.estimateFeesPerGas();
@@ -1749,10 +1809,13 @@ async function localSendGuarded(
       ...(gasPrice !== undefined ? { type: 'legacy' as const, gasPrice } : { type: 'eip1559' as const, maxFeePerGas: maxFeePerGas!, maxPriorityFeePerGas: maxPriorityFeePerGas! }),
     } as Parameters<typeof wallet.prepareTransactionRequest>[0]);
     // The nonce, the second allowance reading and the preparation above wait
-    // on the node too. Asked here, with nothing left to wait for before the
-    // signature; a throw hands the nonce back (1.14.40).
+    // on the node too; a throw hands the nonce back (1.14.40).
     assertToolCallLive('signing');
     signed = await wallet.signTransaction(request as Parameters<typeof wallet.signTransaction>[0]);
+    // viem asks the node for its chain once more before it signs. A call
+    // cancelled during that wait drops the signed bytes here: nothing has left
+    // the process, so the nonce goes back as well (1.14.50).
+    assertToolCallLive('the transaction was broadcast');
   } catch (e) {
     account.nonceManager!.reset({ address, chainId });
     throw e;

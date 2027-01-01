@@ -5,7 +5,8 @@
  *    wraps, is held to the cap as the wallet's own calls.
  * B. transferFrom and approve at a contract with no usable decimals() answer
  *    are refused, and transfer at one that declines it.
- * C. A permit sent to a token outside the registry is priced at its decimals.
+ * C. A permit sent to a token outside the registry is priced at its decimals
+ *    (since 1.14.50 once the operator has pinned them).
  *
  * Every mock is on 127.0.0.1; the key is a throwaway.
  *
@@ -287,7 +288,7 @@ try {
   }
 
   console.log('\nC. A permit at a token outside the registry\n');
-  await judge({ 'one above the cap': [[TOKEN, permit(CAP + 1n)], OVER] }, { 'one at the cap': [TOKEN, permit(CAP)] });
+  await judge({ 'one above the cap': [[TOKEN, permit(CAP + 1n)], OVER] }, { 'one at the cap': [TOKEN, permit(CAP)] }, { env: { ...capped.env, AGENTWALLET_TOKEN_DECIMALS: `${CHAIN}:${TOKEN}=6` } });
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

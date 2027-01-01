@@ -189,7 +189,7 @@ await check('more operations than the policy reads, and operations that cannot b
   assert.ok(!wentOut(many) && !wentOut(broken));
 });
 await check('the operation is read inside a multicall as well', () => {
-  assert.match(rawText(byId(rB, 106)), /not in recipients\.allow/);
+  assert.match(rawText(byId(rB, 106)), /wraps Balancer manageUserBalance/); // a payout is refused inside a batch since 1.14.50
   assert.ok(!wentOut(wrappedOp));
 });
 

@@ -17,7 +17,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import bs58 from 'bs58';
 import { canonicalizeHost } from './ssrf-guard.js';
-import { looksLikeKey } from './keyfile.js';
+import { looksLikeKey, secretFileError } from './keyfile.js';
 
 /** The chain ids this server gives the Solana clusters. An address there is base58; on every other chain it is 0x hex. */
 const SOLANA_CHAINS = new Set([900, 901, 902]);
@@ -308,7 +308,7 @@ export function parsePolicy(text: string): Policy {
  * key for its name was created, and spend_policy reported it to the agent.
  */
 function refuseKeyAsPath(setting: string, value: string | undefined): void {
-  if (value && looksLikeKey(value)) throw new Error(`${setting} takes the path of a file, and what it holds looks like a private key. The value is not shown. Put the path there, and the key in AGENTWALLET_PRIVATE_KEY or AGENTWALLET_SOLANA_KEY.`);
+  if (value && looksLikeKey(value)) throw new Error(`${setting} takes the path of a file, and what it holds looks like a private key. The value is not shown. Put the path there, and the key in AGENTWALLET_PRIVATE_KEY or AGENTWALLET_SOLANA_KEY. If it really is a path, check that its folder exists, or write ./ in front of a relative one.`);
 }
 
 /** Load the policy named by AGENTWALLET_POLICY (none set: EMPTY). The ledger path comes from AGENTWALLET_LEDGER, then the policy, then a default next to the policy when a budget needs one. It is always absolute, so what is reported names one file (1.14.46). */
@@ -319,7 +319,14 @@ export function loadPolicy(env: NodeJS.ProcessEnv = process.env): LoadedPolicy {
   refuseKeyAsPath('AGENTWALLET_LEDGER', ledgerEnv);
   if (!file) return { ...EMPTY, ledgerPath: ledgerEnv ? resolve(ledgerEnv) : null };
   let text: string;
-  try { text = readFileSync(file, 'utf8'); } catch (e) { throw new Error(`AGENTWALLET_POLICY: could not read ${file}: ${(e as Error).message}`); }
+  try { text = readFileSync(file, 'utf8'); } catch (e) {
+    // A mistyped path that ends in .json is named, quotes kept in the value
+    // included, which is what finds the mistake. Any other value may be a
+    // secret in the wrong setting, a passphrase for example, which no pattern
+    // recognizes, so it is not repeated (1.14.50).
+    if (/\.json\W*$/i.test(file)) throw new Error(`AGENTWALLET_POLICY: could not read ${file}: ${(e as Error).message}`);
+    throw new Error(secretFileError('AGENTWALLET_POLICY', file, e, ', and a key or a passphrase has a setting of its own'));
+  }
   const policy = parsePolicy(text);
   refuseKeyAsPath('policy field ledger', policy.ledger);
   const hash = createHash('sha256').update(text).digest('hex');
@@ -338,6 +345,12 @@ export function loadPolicy(env: NodeJS.ProcessEnv = process.env): LoadedPolicy {
   // spends cannot be joined, and an old one may lie in every folder that was
   // ever open, so then the server starts and says which file is not counted.
   let ledgerNotice: string | undefined;
+  // Read through a link in another folder, the policy has its ledger beside
+  // the link, and a server given the file itself has one beside the file: one
+  // budget, counted twice (1.14.50). Only said, because a ledger already kept
+  // beside the link holds spends that count.
+  const target = ledgerPath && !isAbsolute(named) ? linkedFrom(file) : null;
+  if (target) ledgerNotice = `AGENTWALLET_POLICY names a link to ${target}, and the ledger is kept beside the link, at ${ledgerPath}. A server started with that file, or with another link to it, keeps a ledger of its own, and each has the whole budget. Set AGENTWALLET_LEDGER to one full path for all of them.`;
   if (ledgerEnv && !isAbsolute(ledgerEnv) && ledgerPath) {
     const old = resolve(ledgerEnv);
     const started = holdsEntries(ledgerPath);
@@ -346,10 +359,15 @@ export function loadPolicy(env: NodeJS.ProcessEnv = process.env): LoadedPolicy {
         `AGENTWALLET_LEDGER is the relative path "${ledgerEnv}", which is read from the policy's directory since 1.14.46: ${ledgerPath}. That ledger is missing or empty, and there is one in the directory this server was started in, ${old}, ` +
         `whose spends would no longer be counted. Either set AGENTWALLET_LEDGER to ${old}, or move that file to ${ledgerPath}.`
       );
-      ledgerNotice = `the spends in ${old} are not counted. A relative AGENTWALLET_LEDGER was read from the directory of the start until 1.14.46, and both that file and the ledger in use, ${ledgerPath}, hold entries. Move the old file away once its spends are older than the longest window of the policy.`;
+      ledgerNotice = `${ledgerNotice ? `${ledgerNotice} Also, ` : ''}the spends in ${old} are not counted. A relative AGENTWALLET_LEDGER was read from the directory of the start until 1.14.46, and both that file and the ledger in use, ${ledgerPath}, hold entries. Move the old file away once its spends are older than the longest window of the policy.`;
     }
   }
   return { policy, path: file, hash, ledgerPath, ...(ledgerNotice ? { ledgerNotice } : {}) };
+}
+
+/** The file this path leads to, when a link takes it into another folder; null otherwise. A folder reached through a link is the same folder. */
+function linkedFrom(file: string): string | null {
+  try { const real = realpathSync(file); return dirname(real) === realpathSync(dirname(file)) ? null : real; } catch { return null; }
 }
 
 /** Is there a file here with something in it? Each start creates the ledger it is to use, and an empty one holds no spend. */
@@ -493,12 +511,16 @@ export function namedTokenCallAllowed(p: Policy, chainId: number, to: string, wh
  * passed at a listed contract without its arguments being understood, so a
  * receiver the operator had denied went out inside it (1.14.20).
  * recipients.allow is not applied this way at all, because an argument that
- * is a token or a pool is not a recipient.
+ * is a token or a pool is not a recipient. `notZero` leaves the zero address
+ * out, for the bytes a priced call passes on (1.14.50): a list that denies it
+ * would refuse every such call over the zeros in its encoding.
  */
-export function deniedCalldataWord(p: Policy, data: string): string | null {
+export function deniedCalldataWord(p: Policy, data: string, notZero = false): string | null {
   const deny = new Set((p.recipients?.deny || []).filter(a => /^0x[0-9a-fA-F]{40}$/.test(a)).map(a => a.slice(2).toLowerCase()));
+  if (notZero) deny.delete(ZERO_ADDRESS);
   return firstAddressIn(deny, data);
 }
+const ZERO_ADDRESS = '0'.repeat(40);
 
 /**
  * The same reading for contracts.deny (1.14.35): the first contract the
@@ -508,13 +530,14 @@ export function deniedCalldataWord(p: Policy, data: string): string | null {
  * (the loan token of a borrow, the asset of a withdrawal, a token in a swap
  * path).
  */
-export function deniedContractWord(p: Policy, data: string, chainId: number): string | null {
+export function deniedContractWord(p: Policy, data: string, chainId: number, notZero = false): string | null {
   const deny = new Set<string>();
   for (const e of p.contracts?.deny || []) {
     const i = e.indexOf(':');
     const addr = i < 0 ? e : e.slice(i + 1);
     if ((i < 0 || Number(e.slice(0, i)) === chainId) && /^0x[0-9a-fA-F]{40}$/.test(addr)) deny.add(addr.slice(2).toLowerCase());
   }
+  if (notZero) deny.delete(ZERO_ADDRESS);
   return firstAddressIn(deny, data);
 }
 

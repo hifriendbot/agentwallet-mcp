@@ -139,6 +139,7 @@ async function custodian({ allowance = 0n, resetSend = false } = {}) {
       if (req.method === 'POST' && req.url === '/wallets/1/send') {
         seen.sends.push(body);
         if (resetSend) return res.socket.destroy();
+        if (/^0x095ea7b3/.test(String(body.data))) allowance = BigInt('0x' + body.data.slice(74, 138)); // mined at once: pay_x402 reads it before it signs (1.14.50)
         return res.end(JSON.stringify({ success: true, tx_hash: '0x' + 'ab'.repeat(32), signature: SOL_SIG, chain_id: body.chain_id }));
       }
       if (req.method === 'POST' && req.url === '/wallets/1/x402/authorize') { seen.authorize.push(body); return res.end(JSON.stringify({ signature: SIG })); }

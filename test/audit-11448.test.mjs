@@ -174,7 +174,7 @@ try {
       'approvals one at a time': [TOKEN, approve(CAP)],
       'and to another spender': [TOKEN, approve(CAP, PAYEE)],
     };
-    const r = await run([...Object.values(over), ...Object.values(within)], capped);
+    const r = await run([...Object.values(over), ...Object.values(within)], { env: { ...capped.env, AGENTWALLET_TOKEN_DECIMALS: `${CHAIN}:${TOKEN}=6` } }); // a permit of the wallet is priced at a token that is pinned (1.14.50)
     let i = 0;
     for (const name of Object.keys(over)) { const x = r[i++]; await check(`above the cap together, refused: ${name}`, () => refused(x, TOTAL)); }
     for (const name of Object.keys(within)) { const x = r[i++]; await check(`control, goes out: ${name}`, () => went(x)); }

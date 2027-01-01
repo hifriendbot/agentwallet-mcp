@@ -262,7 +262,7 @@ try {
     let r = await run(CELO, [
       [POOL, selfAllowed(C)], [POOL, selfAllowed(C, 'selfPermitAllowedIfNecessary')], [POOL, multi(selfAllowed(C))], [POOL, daiPermit(true)], [C, daiPermit(true)], [MULTICALL3, agg3([C, daiPermit(true)])],
       [POOL, selfAllowed(TOKEN)], [TOKEN, daiPermit(true)], [POOL, daiPermit(false)], [POOL, daiPermit(true, PAYEE)],
-    ], { env: open });
+    ], { env: { ...open, AGENTWALLET_TOKEN_DECIMALS: `${CELO}:${TOKEN}=6` } }); // a permit at another token needs its decimals pinned (1.14.50)
     await check('with unlimited approvals allowed, selfPermitAllowed that names the coin is held to the cap', () => r.slice(0, 3).forEach((x) => refused(x, OVER)));
     await check('and so is a DAI-style permit at the coin or at a contract that is no token, alone and in Multicall3', () => r.slice(3, 6).forEach((x) => refused(x, OVER)));
     await check('control: for another token, taking the allowance away, or signed by another account, they go out', () => r.slice(6).forEach(went));

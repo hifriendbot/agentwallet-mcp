@@ -148,7 +148,7 @@ ok('trusted registry returns real decimals for known assets', () => {
 });
 
 ok('SPL mints resolve from the trusted table', () => {
-  assert.strictEqual(lookupTrustedDecimals(101, 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'), 6);
+  assert.strictEqual(lookupTrustedDecimals(900, 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'), 6);
 });
 
 // AW-002 (reported 2026-09-22): a native-SOL requirement with no asset field
