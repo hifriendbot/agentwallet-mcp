@@ -264,24 +264,26 @@ try {
         assert.equal(new Ledger(g).integrity, null);
       });
     });
-    await check('two processes released together on two hard links: never both, in 12 pairs', async () => {
+    await check('two processes released together on two hard links: never both, and exactly one of two different payments, in 24 pairs', async () => {
       const child = join(dir, 'child.mjs');
       writeFileSync(child, `import { Ledger } from ${JSON.stringify(new URL('../build/ledger.js', import.meta.url).href)};
         const L = new Ledger(process.argv[2]); process.stdout.write('ready\\n');
-        process.stdin.once('data', () => { try { console.log('RESERVED ' + L.reserve(${JSON.stringify(spend)}, ${JSON.stringify(limits)})); } catch (e) { console.log('REFUSED ' + e.message); } process.exit(0); });`);
-      const seen = [];
-      for (let n = 0; n < 12; n++) {
+        process.stdin.once('data', () => { try { console.log('RESERVED ' + L.reserve({ ...${JSON.stringify(spend)}, host: process.argv[3] }, ${JSON.stringify(limits)})); } catch (e) { console.log('REFUSED ' + e.message); } process.exit(0); });`);
+      // Two equal lines (one payment written twice in one millisecond) are both refused, so only different payments always leave one.
+      const seen = { different: [], same: [] };
+      for (let n = 0; n < 24; n++) {
+        const kind = n % 2 ? 'same' : 'different';
         const [f, g] = two();
         linkSync(f, g);
-        const cs = [f, g].map((p) => spawn(process.execPath, [child, p], { stdio: ['pipe', 'pipe', 'ignore'] }));
+        const cs = [f, g].map((p, i) => spawn(process.execPath, [child, p, `host${kind === 'same' ? 0 : i}.example`], { stdio: ['pipe', 'pipe', 'ignore'] }));
         const outs = ['', ''];
         const ends = cs.map((c) => new Promise((r) => c.on('close', r)));
         await Promise.all(cs.map((c, i) => new Promise((r) => c.stdout.on('data', (d) => { outs[i] += d; if (outs[i].includes('ready')) r(); }))));
         for (const c of cs) c.stdin.write('go\n');
         await Promise.all(ends);
-        seen.push(outs.filter((o) => o.includes('RESERVED')).length);
+        seen[kind].push(outs.filter((o) => o.includes('RESERVED')).length);
       }
-      assert.ok(seen.every((n) => n <= 1) && seen.includes(1), `spends reserved per pair: ${seen.join(' ')}`);
+      assert.ok(seen.different.every((n) => n === 1) && seen.same.every((n) => n <= 1), `spends reserved per pair: ${JSON.stringify(seen)}`);
     });
     await check('a second hard link is said on stderr, once, and the server starts and spends', () => {
       const [f, g] = two();
